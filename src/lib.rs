@@ -25,6 +25,8 @@ use gaussamer_types::{Gaussians, ShDegree};
 #[cfg(not(target_arch = "wasm32"))]
 use glam::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use spz4::{
     FRACTIONAL_BITS, byte_shuffle, encode_alphas, encode_colors, encode_positions,
     encode_rotations_compact, encode_scales, encode_sh, morton_order_slice, sparsify_sh,
@@ -284,6 +286,67 @@ fn encode_progressive_spatial(
     )
 }
 
+/// Encode one tier `[s, e)`: morton-reorder, quantize + byte-shuffle every
+/// attribute, and emit one ZSTD blob. Large tiers pick the smaller of the
+/// PQ and plain SH encodings; the returned triple is
+/// `(splat_count, uncompressed_len, compressed_blob)`.
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_tier(
+    g: &Gaussians,
+    s: usize,
+    e: usize,
+    rest_per: usize,
+    fixed_scale: f32,
+    flags: u8,
+) -> (usize, usize, Vec<u8>) {
+    let morton = morton_order_slice(&g.positions[s..e]);
+    let positions: Vec<Vec3> = morton.iter().map(|&i| g.positions[s + i]).collect();
+    let opacity: Vec<f32> = morton.iter().map(|&i| g.opacity[s + i]).collect();
+    let sh_dc: Vec<Vec3> = morton.iter().map(|&i| g.sh_dc[s + i]).collect();
+    let scale: Vec<Vec3> = morton.iter().map(|&i| g.scale[s + i]).collect();
+    let rotation: Vec<[f32; 4]> = morton.iter().map(|&i| g.rotation[s + i]).collect();
+    let sh_tier: Vec<f32> = morton
+        .iter()
+        .flat_map(|&i| {
+            let base = (s + i) * rest_per;
+            g.sh_rest[base..base + rest_per].iter().copied()
+        })
+        .collect();
+    let sh_encoded = encode_sh(&sparsify_sh(&sh_tier));
+    let mut non_sh = Vec::new();
+    non_sh.extend_from_slice(&byte_shuffle(&encode_positions(&positions, fixed_scale), 9));
+    non_sh.extend_from_slice(&encode_alphas(&opacity));
+    non_sh.extend_from_slice(&byte_shuffle(&encode_colors(&sh_dc), 3));
+    non_sh.extend_from_slice(&byte_shuffle(&encode_scales(&scale), 3));
+    non_sh.extend_from_slice(&byte_shuffle(&encode_rotations_compact(&rotation), 4));
+
+    let tier_count = e - s;
+    let try_pq = flags & FLAG_PQ != 0 && tier_count >= 100_000;
+    if try_pq {
+        let (codebook, indices) = pq::encode(&sh_encoded, rest_per);
+        let mut raw_pq = non_sh.clone();
+        raw_pq.extend_from_slice(&codebook);
+        raw_pq.extend_from_slice(&indices);
+        let mut raw_plain = non_sh;
+        raw_plain.extend_from_slice(&sh_encoded);
+
+        // Compress both candidates concurrently: on the big tiers the plain
+        // blob dominates the whole encode's critical path, so overlapping
+        // the (smaller) PQ blob with it is free.
+        let (comp_pq, comp_plain) =
+            rayon::join(|| zstd_compress(&raw_pq), || zstd_compress(&raw_plain));
+        if comp_pq.len() * 10 < comp_plain.len() * 9 {
+            (tier_count, raw_pq.len(), comp_pq)
+        } else {
+            (tier_count, raw_plain.len(), comp_plain)
+        }
+    } else {
+        non_sh.extend_from_slice(&sh_encoded);
+        let comp = zstd_compress(&non_sh);
+        (tier_count, non_sh.len(), comp)
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn write_progressive_tiers(g: &Gaussians, fracs: &[f32], flags: u8) -> Vec<u8> {
     let count = g.count();
@@ -292,55 +355,13 @@ fn write_progressive_tiers(g: &Gaussians, fracs: &[f32], flags: u8) -> Vec<u8> {
     let fixed_scale = (1u32 << FRACTIONAL_BITS) as f32;
     let bounds = prog_tier_bounds(count, fracs);
 
-    let mut tiers: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-    for w in bounds.windows(2) {
-        let (s, e) = (w[0], w[1]);
-        let morton = morton_order_slice(&g.positions[s..e]);
-        let positions: Vec<Vec3> = morton.iter().map(|&i| g.positions[s + i]).collect();
-        let opacity: Vec<f32> = morton.iter().map(|&i| g.opacity[s + i]).collect();
-        let sh_dc: Vec<Vec3> = morton.iter().map(|&i| g.sh_dc[s + i]).collect();
-        let scale: Vec<Vec3> = morton.iter().map(|&i| g.scale[s + i]).collect();
-        let rotation: Vec<[f32; 4]> = morton.iter().map(|&i| g.rotation[s + i]).collect();
-        let sh_tier: Vec<f32> = morton
-            .iter()
-            .flat_map(|&i| {
-                let base = (s + i) * rest_per;
-                g.sh_rest[base..base + rest_per].iter().copied()
-            })
-            .collect();
-        let sh_sparse = sparsify_sh(&sh_tier);
-        let sh_encoded = encode_sh(&sh_sparse);
-        let mut non_sh = Vec::new();
-        non_sh.extend_from_slice(&byte_shuffle(&encode_positions(&positions, fixed_scale), 9));
-        non_sh.extend_from_slice(&encode_alphas(&opacity));
-        non_sh.extend_from_slice(&byte_shuffle(&encode_colors(&sh_dc), 3));
-        non_sh.extend_from_slice(&byte_shuffle(&encode_scales(&scale), 3));
-        non_sh.extend_from_slice(&byte_shuffle(&encode_rotations_compact(&rotation), 4));
-        let tier_count = e - s;
-        let try_pq = flags & FLAG_PQ != 0 && tier_count >= 100_000;
-        let (uncomp_len, comp) = if try_pq {
-            let (codebook, indices) = pq::encode(&sh_encoded, rest_per);
-            let mut raw_pq = non_sh.clone();
-            raw_pq.extend_from_slice(&codebook);
-            raw_pq.extend_from_slice(&indices);
-            let comp_pq = zstd_compress(&raw_pq);
-
-            let mut raw_plain = non_sh;
-            raw_plain.extend_from_slice(&sh_encoded);
-            let comp_plain = zstd_compress(&raw_plain);
-
-            if comp_pq.len() * 10 < comp_plain.len() * 9 {
-                (raw_pq.len(), comp_pq)
-            } else {
-                (raw_plain.len(), comp_plain)
-            }
-        } else {
-            non_sh.extend_from_slice(&sh_encoded);
-            let comp = zstd_compress(&non_sh);
-            (non_sh.len(), comp)
-        };
-        tiers.push((e - s, uncomp_len, comp));
-    }
+    // Tiers are independent; compress them in parallel. The last (largest)
+    // tier bounds the makespan, so smaller tiers ride along on spare cores.
+    let ranges: Vec<(usize, usize)> = bounds.windows(2).map(|w| (w[0], w[1])).collect();
+    let tiers: Vec<(usize, usize, Vec<u8>)> = ranges
+        .par_iter()
+        .map(|&(s, e)| encode_tier(g, s, e, rest_per, fixed_scale, flags))
+        .collect();
 
     let num_tiers = tiers.len() as u8;
     let body: usize = tiers.iter().map(|t| t.2.len()).sum();
