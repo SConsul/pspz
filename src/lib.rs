@@ -11,18 +11,24 @@
 //!
 //! Layered on top of the Niantic SPZ v4 per-stream encodings from [`spz4`].
 
+mod decode;
 mod pq;
 
-use gaussamer_types::{Gaussians, ShDegree};
-use glam::Vec3;
-use spz4::{
-    FRACTIONAL_BITS, byte_unshuffle, decode_alphas, decode_colors, decode_positions,
-    decode_rotations, decode_rotations_compact, decode_scales, decode_sh, decompress,
+#[cfg(not(target_arch = "wasm32"))]
+pub use decode::read_file;
+pub use decode::{
+    ProgAccum, ProgHeader, ProgTier, decode_tier, decode_tier_into, parse_header, read_bytes,
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+use gaussamer_types::{Gaussians, ShDegree};
+#[cfg(not(target_arch = "wasm32"))]
+use glam::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use spz4::{
-    byte_shuffle, encode_alphas, encode_colors, encode_positions, encode_rotations_compact,
-    encode_scales, encode_sh, morton_order_slice, sparsify_sh, zstd_compress,
+    FRACTIONAL_BITS, byte_shuffle, encode_alphas, encode_colors, encode_positions,
+    encode_rotations_compact, encode_scales, encode_sh, morton_order_slice, sparsify_sh,
+    zstd_compress,
 };
 
 pub const MAGIC: [u8; 4] = *b"NGPR";
@@ -74,203 +80,6 @@ pub enum Ordering {
         camera_eye: Vec3,
         dist_weight: f32,
     },
-}
-
-/// One tier's TOC entry: splat count + compressed/uncompressed byte sizes,
-/// plus the file offset of its compressed blob.
-#[derive(Clone, Copy, Debug)]
-pub struct ProgTier {
-    pub count: usize,
-    pub file_offset: usize,
-    pub compressed_size: usize,
-    pub uncompressed_size: usize,
-}
-
-/// Parsed `NGPR` header + tier TOC.
-#[derive(Clone, Debug)]
-pub struct ProgHeader {
-    pub flags: u8,
-    pub num_points: usize,
-    pub sh_degree: ShDegree,
-    pub tiers: Vec<ProgTier>,
-}
-
-/// Growing per-attribute accumulators for progressive decode.
-#[derive(Default)]
-pub struct ProgAccum {
-    pub positions: Vec<Vec3>,
-    pub opacity: Vec<f32>,
-    pub sh_dc: Vec<Vec3>,
-    pub scale: Vec<Vec3>,
-    pub rotation: Vec<[f32; 4]>,
-    pub sh_rest: Vec<f32>,
-}
-
-impl ProgAccum {
-    /// Clone the splats decoded so far into a renderer-shaped
-    /// [`Gaussians`], leaving the accumulator to keep growing as later
-    /// tiers arrive. Used by the streaming path to push each cumulative
-    /// refinement to the viewer.
-    pub fn snapshot(&self, sh_degree: ShDegree) -> Gaussians {
-        Gaussians::new(
-            self.opacity.clone(),
-            self.positions.clone(),
-            self.rotation.clone(),
-            self.scale.clone(),
-            self.sh_dc.clone(),
-            sh_degree,
-            self.sh_rest.clone(),
-        )
-    }
-
-    pub fn into_gaussians(self, sh_degree: ShDegree) -> Gaussians {
-        Gaussians::new(
-            self.opacity,
-            self.positions,
-            self.rotation,
-            self.scale,
-            self.sh_dc,
-            sh_degree,
-            self.sh_rest,
-        )
-    }
-}
-
-pub fn parse_header(bytes: &[u8]) -> ProgHeader {
-    assert!(bytes.len() >= HEADER_BYTES, "NGPR header truncated");
-    assert_eq!(&bytes[0..4], &MAGIC, "NGPR magic mismatch");
-    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    assert_eq!(version, VERSION, "only NGPR v1 supported");
-    let num_points = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    let sh_degree = ShDegree::new(bytes[12]);
-    let num_tiers = bytes[13] as usize;
-    let flags = bytes[14];
-    let toc_len = num_tiers * 12;
-    assert!(bytes.len() >= HEADER_BYTES + toc_len, "NGPR TOC truncated");
-    let mut tiers = Vec::with_capacity(num_tiers);
-    let mut cursor = HEADER_BYTES + toc_len;
-    for i in 0..num_tiers {
-        let o = HEADER_BYTES + i * 12;
-        let count = u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()) as usize;
-        let comp = u32::from_le_bytes(bytes[o + 4..o + 8].try_into().unwrap()) as usize;
-        let uncomp = u32::from_le_bytes(bytes[o + 8..o + 12].try_into().unwrap()) as usize;
-        tiers.push(ProgTier {
-            count,
-            file_offset: cursor,
-            compressed_size: comp,
-            uncompressed_size: uncomp,
-        });
-        cursor += comp;
-    }
-    ProgHeader {
-        flags,
-        num_points,
-        sh_degree,
-        tiers,
-    }
-}
-
-/// Decode one decompressed tier blob (attribute-major) and append its
-/// splats to the accumulators. Shared by the eager reader and the
-/// streaming web path.
-pub fn decode_tier_into(
-    raw: &[u8],
-    tier: &ProgTier,
-    sh_degree: ShDegree,
-    flags: u8,
-    acc: &mut ProgAccum,
-) {
-    let tc = tier.count;
-    let rest_per = sh_degree.rest_floats_per_gaussian();
-    let fixed_scale = 1.0 / (1u32 << FRACTIONAL_BITS) as f32;
-    let (mut o, take) = (0usize, |o: &mut usize, n: usize| {
-        let s = *o;
-        *o += n;
-        s..*o
-    });
-    let pos = take(&mut o, tc * 9);
-    let alpha = take(&mut o, tc);
-    let color = take(&mut o, tc * 3);
-    let scale = take(&mut o, tc * 3);
-    let rot = take(&mut o, tc * 4);
-    let non_sh_bytes = o;
-    let expected_pq = non_sh_bytes + pq::codebook_bytes(rest_per) + pq::indices_bytes(tc, rest_per);
-    let use_pq = flags & FLAG_PQ != 0 && rest_per > 0 && raw.len() == expected_pq;
-    let sh = if use_pq {
-        let cb = take(&mut o, pq::codebook_bytes(rest_per));
-        let idx = take(&mut o, pq::indices_bytes(tc, rest_per));
-        (cb, idx)
-    } else {
-        let r = take(&mut o, tc * rest_per);
-        (r.clone(), r)
-    };
-    assert_eq!(o, raw.len(), "NGPR tier blob size mismatch");
-    if flags & FLAG_SHUFFLE != 0 {
-        let pos_us = byte_unshuffle(&raw[pos], 9);
-        let color_us = byte_unshuffle(&raw[color], 3);
-        let scale_us = byte_unshuffle(&raw[scale], 3);
-        let rot_us = byte_unshuffle(&raw[rot], 4);
-        acc.positions
-            .extend(decode_positions(&pos_us, tc, fixed_scale));
-        acc.opacity.extend(decode_alphas(&raw[alpha], tc));
-        acc.sh_dc.extend(decode_colors(&color_us, tc));
-        acc.scale.extend(decode_scales(&scale_us, tc));
-        acc.rotation.extend(decode_rotations_compact(&rot_us, tc));
-    } else {
-        acc.positions
-            .extend(decode_positions(&raw[pos], tc, fixed_scale));
-        acc.opacity.extend(decode_alphas(&raw[alpha], tc));
-        acc.sh_dc.extend(decode_colors(&raw[color], tc));
-        acc.scale.extend(decode_scales(&raw[scale], tc));
-        acc.rotation.extend(decode_rotations(&raw[rot], tc));
-    }
-    if use_pq {
-        let sh_bytes = pq::decode(&raw[sh.0], &raw[sh.1], tc, rest_per);
-        acc.sh_rest.extend(decode_sh(&sh_bytes, tc, rest_per));
-    } else {
-        acc.sh_rest.extend(decode_sh(&raw[sh.0], tc, rest_per));
-    }
-}
-
-/// Decompress one tier's compressed blob and append its splats to `acc`.
-/// The streaming web path calls this once per tier as bytes arrive,
-/// pushing the growing `acc` to the viewer between calls.
-pub fn decode_tier(
-    compressed: &[u8],
-    tier: &ProgTier,
-    sh_degree: ShDegree,
-    flags: u8,
-    acc: &mut ProgAccum,
-) {
-    let raw = decompress(compressed, tier.uncompressed_size);
-    decode_tier_into(&raw, tier, sh_degree, flags, acc);
-}
-
-/// Eager full decode of an `NGPR` file (all tiers concatenated). Native
-/// + wasm; the streaming web path decodes tier-by-tier instead.
-pub fn read_bytes(bytes: &[u8]) -> Gaussians {
-    let header = parse_header(bytes);
-    let mut acc = ProgAccum::default();
-    for tier in &header.tiers {
-        let raw = decompress(
-            &bytes[tier.file_offset..tier.file_offset + tier.compressed_size],
-            tier.uncompressed_size,
-        );
-        decode_tier_into(&raw, tier, header.sh_degree, header.flags, &mut acc);
-    }
-    assert_eq!(
-        acc.positions.len(),
-        header.num_points,
-        "NGPR count mismatch"
-    );
-    acc.into_gaussians(header.sh_degree)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn read_file(path: &std::path::Path) -> Gaussians {
-    let file = std::fs::File::open(path).unwrap();
-    let mmap = unsafe { memmap2::Mmap::map(&file).unwrap() };
-    read_bytes(&mmap)
 }
 
 // ---------------------------------------------------------------------------
