@@ -74,6 +74,35 @@ pub(super) fn decode(codebook: &[u8], indices: &[u8], n: usize, rest_per: usize)
     out
 }
 
+/// Reconstruct SH-rest coefficients straight into `dst` as dequantized
+/// f32s, fusing the codebook gather with spz4's SH dequant so no unpacked
+/// per-tier byte buffer is materialized. Used by the eager decode path.
+pub(super) fn decode_sh_into(
+    codebook: &[u8],
+    indices: &[u8],
+    n: usize,
+    rest_per: usize,
+    dst: &mut [f32],
+) {
+    assert_eq!(rest_per % SUBSPACE_DIM, 0);
+    let num_sub = rest_per / SUBSPACE_DIM;
+    assert_eq!(codebook.len(), num_sub * NUM_CENTROIDS * SUBSPACE_DIM);
+    assert_eq!(indices.len(), n * num_sub);
+    assert_eq!(dst.len(), n * rest_per);
+
+    for s in 0..num_sub {
+        let cb_base = s * NUM_CENTROIDS * SUBSPACE_DIM;
+        for i in 0..n {
+            let idx = indices[s * n + i] as usize;
+            let src = cb_base + idx * SUBSPACE_DIM;
+            let out = i * rest_per + s * SUBSPACE_DIM;
+            for d in 0..SUBSPACE_DIM {
+                dst[out + d] = spz4::dequant_sh(codebook[src + d]);
+            }
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn dist_sq(a: &[u8], b: &[u8]) -> u32 {
     a.iter()

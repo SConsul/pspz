@@ -12,8 +12,10 @@ use glam::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use spz4::{
-    FRACTIONAL_BITS, byte_unshuffle, decode_alphas, decode_colors, decode_positions,
-    decode_rotations, decode_rotations_compact, decode_scales, decode_sh, decompress,
+    FRACTIONAL_BITS, byte_unshuffle, decode_alphas, decode_alphas_into, decode_colors,
+    decode_colors_into, decode_positions, decode_positions_into, decode_rotations,
+    decode_rotations_compact, decode_rotations_compact_into, decode_rotations_into, decode_scales,
+    decode_scales_into, decode_sh, decode_sh_into, decompress,
 };
 
 use crate::pq;
@@ -243,7 +245,6 @@ pub fn decode_tier(
 /// Disjoint destination sub-slices for one tier's splats, carved out of the
 /// preallocated full-length arrays so tiers decode in parallel with no
 /// aliasing.
-#[cfg(not(target_arch = "wasm32"))]
 struct TierDst<'a> {
     positions: &'a mut [Vec3],
     opacity: &'a mut [f32],
@@ -253,7 +254,10 @@ struct TierDst<'a> {
     sh_rest: &'a mut [f32],
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+/// Decode one decompressed tier blob straight into the preallocated final
+/// arrays. Unlike [`decode_tier_into`], this writes through spz4's
+/// `_into` primitives so no owned per-attribute Vec is materialized —
+/// keeping the eager-decode transient peak at ~1×.
 fn decode_tier_into_slices(raw: &[u8], rest_per: usize, flags: u8, dst: TierDst) {
     let TierDst {
         positions,
@@ -280,34 +284,38 @@ fn decode_tier_into_slices(raw: &[u8], rest_per: usize, flags: u8, dst: TierDst)
         let color_us = byte_unshuffle(&raw[color], 3);
         let scale_us = byte_unshuffle(&raw[scale], 3);
         let rot_us = byte_unshuffle(&raw[rot], 4);
-        positions.copy_from_slice(&decode_positions(&pos_us, tc, fixed_scale));
-        opacity.copy_from_slice(&decode_alphas(&raw[alpha], tc));
-        sh_dc.copy_from_slice(&decode_colors(&color_us, tc));
-        scale_dst.copy_from_slice(&decode_scales(&scale_us, tc));
-        rotation.copy_from_slice(&decode_rotations_compact(&rot_us, tc));
+        decode_positions_into(&pos_us, positions, fixed_scale);
+        decode_alphas_into(&raw[alpha], opacity);
+        decode_colors_into(&color_us, sh_dc);
+        decode_scales_into(&scale_us, scale_dst);
+        decode_rotations_compact_into(&rot_us, rotation);
     } else {
-        positions.copy_from_slice(&decode_positions(&raw[pos], tc, fixed_scale));
-        opacity.copy_from_slice(&decode_alphas(&raw[alpha], tc));
-        sh_dc.copy_from_slice(&decode_colors(&raw[color], tc));
-        scale_dst.copy_from_slice(&decode_scales(&raw[scale], tc));
-        rotation.copy_from_slice(&decode_rotations(&raw[rot], tc));
+        decode_positions_into(&raw[pos], positions, fixed_scale);
+        decode_alphas_into(&raw[alpha], opacity);
+        decode_colors_into(&raw[color], sh_dc);
+        decode_scales_into(&raw[scale], scale_dst);
+        decode_rotations_into(&raw[rot], rotation);
     }
     if use_pq {
-        let sh_bytes = pq::decode(&raw[sh_cb], &raw[sh_idx], tc, rest_per);
-        sh_rest.copy_from_slice(&decode_sh(&sh_bytes, tc, rest_per));
+        pq::decode_sh_into(&raw[sh_cb], &raw[sh_idx], tc, rest_per, sh_rest);
     } else {
-        sh_rest.copy_from_slice(&decode_sh(&raw[sh_cb], tc, rest_per));
+        decode_sh_into(&raw[sh_cb], sh_rest);
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn read_bytes_parallel(header: &ProgHeader, bytes: &[u8]) -> Gaussians {
+/// Eager full decode of an `NGPR` file (all tiers concatenated).
+///
+/// Preallocates the final arrays, carves one disjoint destination slice
+/// per tier, then decodes tiers into them (natively in parallel). The
+/// streaming web path decodes tier-by-tier via [`decode_tier`] instead.
+pub fn read_bytes(bytes: &[u8]) -> Gaussians {
+    let header = parse_header(bytes);
     let ProgHeader {
         flags,
         num_points,
         sh_degree,
         tiers,
-    } = header;
+    } = &header;
     let (flags, num_points, sh_degree) = (*flags, *num_points, *sh_degree);
     let rest_per = sh_degree.rest_floats_per_gaussian();
     let total: usize = tiers.iter().map(|t| t.count).sum();
@@ -354,49 +362,24 @@ fn read_bytes_parallel(header: &ProgHeader, bytes: &[u8]) -> Gaussians {
         assert!(p.is_empty() && sh.is_empty(), "NGPR tier split leftover");
     }
 
-    tiers
-        .par_iter()
-        .zip(dsts.into_par_iter())
-        .for_each(|(tier, dst)| {
-            let raw = decompress(
-                &bytes[tier.file_offset..tier.file_offset + tier.compressed_size],
-                tier.uncompressed_size,
-            );
-            decode_tier_into_slices(&raw, rest_per, flags, dst);
-        });
-
-    Gaussians::new(
-        opacity, positions, rotation, scale, sh_dc, sh_degree, sh_rest,
-    )
-}
-
-#[cfg(target_arch = "wasm32")]
-fn read_bytes_serial(header: &ProgHeader, bytes: &[u8]) -> Gaussians {
-    let mut acc = ProgAccum::with_capacity(header.num_points, header.sh_degree);
-    for tier in &header.tiers {
+    let decode_one = |(tier, dst): (&ProgTier, TierDst)| {
         let raw = decompress(
             &bytes[tier.file_offset..tier.file_offset + tier.compressed_size],
             tier.uncompressed_size,
         );
-        decode_tier_into(&raw, tier, header.sh_degree, header.flags, &mut acc);
-    }
-    assert_eq!(
-        acc.positions.len(),
-        header.num_points,
-        "NGPR count mismatch"
-    );
-    acc.into_gaussians(header.sh_degree)
-}
-
-/// Eager full decode of an `NGPR` file (all tiers concatenated). The
-/// streaming web path decodes tier-by-tier via [`decode_tier`] instead.
-pub fn read_bytes(bytes: &[u8]) -> Gaussians {
-    let header = parse_header(bytes);
+        decode_tier_into_slices(&raw, rest_per, flags, dst);
+    };
     #[cfg(not(target_arch = "wasm32"))]
-    let g = read_bytes_parallel(&header, bytes);
+    tiers
+        .par_iter()
+        .zip(dsts.into_par_iter())
+        .for_each(decode_one);
     #[cfg(target_arch = "wasm32")]
-    let g = read_bytes_serial(&header, bytes);
-    g
+    tiers.iter().zip(dsts).for_each(decode_one);
+
+    Gaussians::new(
+        opacity, positions, rotation, scale, sh_dc, sh_degree, sh_rest,
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
