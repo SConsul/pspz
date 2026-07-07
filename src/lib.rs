@@ -13,12 +13,15 @@
 
 mod decode;
 mod pq;
+mod stream;
+mod zstd_push;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use decode::read_file;
 pub use decode::{
     ProgAccum, ProgHeader, ProgTier, decode_tier, decode_tier_into, parse_header, read_bytes,
 };
+pub use stream::{StreamEvent, StreamingDecoder};
 
 #[cfg(not(target_arch = "wasm32"))]
 use gaussamer_types::{Gaussians, ShDegree};
