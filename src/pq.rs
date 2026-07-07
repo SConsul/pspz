@@ -61,6 +61,7 @@ pub(super) fn encode(sh_bytes: &[u8], rest_per: usize) -> (Vec<u8>, Vec<u8>) {
     (codebook, indices)
 }
 
+#[cfg(test)]
 pub(super) fn decode(codebook: &[u8], indices: &[u8], n: usize, rest_per: usize) -> Vec<u8> {
     assert_eq!(rest_per % SUBSPACE_DIM, 0);
     let num_sub = rest_per / SUBSPACE_DIM;

@@ -12,10 +12,9 @@ use glam::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use spz4::{
-    FRACTIONAL_BITS, byte_unshuffle, decode_alphas, decode_alphas_into, decode_colors,
-    decode_colors_into, decode_positions, decode_positions_into, decode_rotations,
-    decode_rotations_compact, decode_rotations_compact_into, decode_rotations_into, decode_scales,
-    decode_scales_into, decode_sh, decode_sh_into, decompress,
+    FRACTIONAL_BITS, byte_unshuffle, decode_alphas_into, decode_colors_into, decode_positions_into,
+    decode_rotations_compact_into, decode_rotations_into, decode_scales_into, decode_sh_into,
+    decompress,
 };
 
 use crate::pq;
@@ -201,30 +200,59 @@ pub fn decode_tier_into(
         sh_idx,
         use_pq,
     } = tier_layout(raw.len(), tc, rest_per, flags);
+
+    // Grow each accumulator by this tier's splats and decode straight into
+    // the freshly-appended tail (filler is immediately overwritten), so no
+    // owned per-attribute Vec is materialized. Capacity reserved up front by
+    // `ProgAccum::with_capacity` keeps these `resize`s from realloc-copying.
+    let ProgAccum {
+        positions,
+        opacity,
+        sh_dc,
+        scale: acc_scale,
+        rotation,
+        sh_rest,
+    } = acc;
+    let pos_off = positions.len();
+    let alpha_off = opacity.len();
+    let color_off = sh_dc.len();
+    let scale_off = acc_scale.len();
+    let rot_off = rotation.len();
+    let sh_off = sh_rest.len();
+    positions.resize(pos_off + tc, Vec3::ZERO);
+    opacity.resize(alpha_off + tc, 0.0);
+    sh_dc.resize(color_off + tc, Vec3::ZERO);
+    acc_scale.resize(scale_off + tc, Vec3::ZERO);
+    rotation.resize(rot_off + tc, [0.0; 4]);
+    sh_rest.resize(sh_off + tc * rest_per, 0.0);
+    let positions = &mut positions[pos_off..];
+    let opacity = &mut opacity[alpha_off..];
+    let sh_dc = &mut sh_dc[color_off..];
+    let scale_dst = &mut acc_scale[scale_off..];
+    let rotation = &mut rotation[rot_off..];
+    let sh_rest = &mut sh_rest[sh_off..];
+
     if flags & FLAG_SHUFFLE != 0 {
         let pos_us = byte_unshuffle(&raw[pos], 9);
         let color_us = byte_unshuffle(&raw[color], 3);
         let scale_us = byte_unshuffle(&raw[scale], 3);
         let rot_us = byte_unshuffle(&raw[rot], 4);
-        acc.positions
-            .extend(decode_positions(&pos_us, tc, fixed_scale));
-        acc.opacity.extend(decode_alphas(&raw[alpha], tc));
-        acc.sh_dc.extend(decode_colors(&color_us, tc));
-        acc.scale.extend(decode_scales(&scale_us, tc));
-        acc.rotation.extend(decode_rotations_compact(&rot_us, tc));
+        decode_positions_into(&pos_us, positions, fixed_scale);
+        decode_alphas_into(&raw[alpha], opacity);
+        decode_colors_into(&color_us, sh_dc);
+        decode_scales_into(&scale_us, scale_dst);
+        decode_rotations_compact_into(&rot_us, rotation);
     } else {
-        acc.positions
-            .extend(decode_positions(&raw[pos], tc, fixed_scale));
-        acc.opacity.extend(decode_alphas(&raw[alpha], tc));
-        acc.sh_dc.extend(decode_colors(&raw[color], tc));
-        acc.scale.extend(decode_scales(&raw[scale], tc));
-        acc.rotation.extend(decode_rotations(&raw[rot], tc));
+        decode_positions_into(&raw[pos], positions, fixed_scale);
+        decode_alphas_into(&raw[alpha], opacity);
+        decode_colors_into(&raw[color], sh_dc);
+        decode_scales_into(&raw[scale], scale_dst);
+        decode_rotations_into(&raw[rot], rotation);
     }
     if use_pq {
-        let sh_bytes = pq::decode(&raw[sh_cb], &raw[sh_idx], tc, rest_per);
-        acc.sh_rest.extend(decode_sh(&sh_bytes, tc, rest_per));
+        pq::decode_sh_into(&raw[sh_cb], &raw[sh_idx], tc, rest_per, sh_rest);
     } else {
-        acc.sh_rest.extend(decode_sh(&raw[sh_cb], tc, rest_per));
+        decode_sh_into(&raw[sh_cb], sh_rest);
     }
 }
 
