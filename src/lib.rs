@@ -11,6 +11,8 @@
 //!
 //! Layered on top of the Niantic SPZ v4 per-stream encodings from [`spz4`].
 
+#[cfg(not(target_arch = "wasm32"))]
+mod coverage;
 mod decode;
 mod pq;
 mod stream;
@@ -76,6 +78,11 @@ pub enum SpatialMode {
 /// spatial modes.
 #[cfg(not(target_arch = "wasm32"))]
 pub enum Ordering {
+    /// Grid-stratified importance: guarantees every occupied region of the
+    /// scene bbox contributes its best splats to early tiers, so a K<N prefix
+    /// thins uniformly instead of dropping a whole low-scoring region as a
+    /// coherent hole. See [`coverage`].
+    Coverage,
     Importance,
     Spatial {
         camera: ViewCamera,
@@ -92,6 +99,16 @@ pub enum Ordering {
 // callers; the web viewer decodes but never encodes.
 // ---------------------------------------------------------------------------
 
+/// Per-splat importance: `ln(sigmoid(opacity)) + Σ log-scale − min log-scale`
+/// = log-space opacity × footprint-area (the two largest scale axes).
+#[cfg(not(target_arch = "wasm32"))]
+fn raw_importance(g: &Gaussians, i: usize) -> f32 {
+    let p = 1.0 / (1.0 + (-g.opacity[i]).exp());
+    let s = g.scale[i];
+    let min_scale = s.x.min(s.y).min(s.z);
+    p.ln() + s.x + s.y + s.z - min_scale
+}
+
 /// Descending importance permutation: most visually significant splats
 /// first. Score = `sigmoid(opacity) · exp(Σ log-scale)` (coverage-weighted
 /// brightness) in log-space to avoid overflow.
@@ -103,10 +120,7 @@ pub enum Ordering {
 #[cfg(not(target_arch = "wasm32"))]
 fn importance_order(g: &Gaussians, camera_eye: Option<Vec3>, dist_weight: f32) -> Vec<usize> {
     let log_score = |i: usize| -> f32 {
-        let p = 1.0 / (1.0 + (-g.opacity[i]).exp());
-        let s = g.scale[i];
-        let min_scale = s.x.min(s.y).min(s.z);
-        let base = p.ln() + s.x + s.y + s.z - min_scale;
+        let base = raw_importance(g, i);
         match camera_eye {
             Some(eye) => {
                 let dist = (g.positions[i] - eye).length().max(0.01);
@@ -122,12 +136,7 @@ fn importance_order(g: &Gaussians, camera_eye: Option<Vec3>, dist_weight: f32) -
 
 #[cfg(not(target_arch = "wasm32"))]
 fn spatial_importance_order(g: &Gaussians, camera: &ViewCamera, mode: &SpatialMode) -> Vec<usize> {
-    let base_score = |i: usize| -> f32 {
-        let p = 1.0 / (1.0 + (-g.opacity[i]).exp());
-        let s = g.scale[i];
-        let min_scale = s.x.min(s.y).min(s.z);
-        p.ln() + s.x + s.y + s.z - min_scale
-    };
+    let base_score = |i: usize| -> f32 { raw_importance(g, i) };
     let spatial_score = |i: usize, weight: f32| -> f32 {
         let base = base_score(i);
         let to_splat = g.positions[i] - camera.eye;
@@ -233,6 +242,7 @@ const fn pq_flags(sh_degree: ShDegree) -> u8 {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn encode(gaussians: &Gaussians, tier_fracs: &[f32], ordering: &Ordering) -> Vec<u8> {
     match ordering {
+        Ordering::Coverage => encode_progressive_coverage(gaussians, tier_fracs),
         Ordering::Importance => encode_progressive(gaussians, None, 0.0, tier_fracs),
         Ordering::Spatial { camera, mode } => {
             encode_progressive_spatial(gaussians, camera, mode, tier_fracs)
@@ -268,6 +278,12 @@ fn encode_progressive(
         gaussians,
         &importance_order(gaussians, camera_eye, dist_weight),
     );
+    write_progressive_tiers(&g, tier_fracs, FLAG_SHUFFLE | pq_flags(g.sh_degree))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_progressive_coverage(gaussians: &Gaussians, tier_fracs: &[f32]) -> Vec<u8> {
+    let g = reorder(gaussians, &coverage::coverage_order(gaussians));
     write_progressive_tiers(&g, tier_fracs, FLAG_SHUFFLE | pq_flags(g.sh_degree))
 }
 
@@ -426,5 +442,82 @@ mod tests {
         for &o in &back.opacity {
             assert!(o.is_finite());
         }
+    }
+
+    fn synthetic_scene(n: usize) -> Gaussians {
+        let rest_per = ShDegree::new(3).rest_floats_per_gaussian();
+        Gaussians::new(
+            (0..n).map(|i| (i as f32 / n as f32) * 2.0 - 1.0).collect(),
+            (0..n)
+                .map(|i| {
+                    let f = i as f32 * 0.02;
+                    Vec3::new(f.sin() * 4.0, f.cos() * 4.0, f * 0.05)
+                })
+                .collect(),
+            (0..n).map(|_| [1.0, 0.0, 0.0, 0.0]).collect(),
+            (0..n)
+                .map(|i| Vec3::splat((i as f32 % 5.0) - 2.0))
+                .collect(),
+            (0..n).map(|_| Vec3::new(0.3, -0.1, 0.5)).collect(),
+            ShDegree::new(3),
+            (0..n * rest_per)
+                .map(|i| (i as f32 * 0.001).sin())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn coverage_round_trip() {
+        let n = 4000;
+        let g = synthetic_scene(n);
+        let bytes = encode(&g, DEFAULT_TIER_FRACS, &Ordering::Coverage);
+        assert_eq!(&bytes[0..4], &MAGIC);
+        let back = read_bytes(&bytes);
+        assert_eq!(back.count(), n);
+    }
+
+    #[test]
+    fn coverage_order_deterministic() {
+        let g = synthetic_scene(4000);
+        assert_eq!(coverage::coverage_order(&g), coverage::coverage_order(&g));
+    }
+
+    #[test]
+    fn coverage_first_tier_spans_voxels() {
+        // Two dense clusters far apart: a pure-importance prefix that fits only
+        // one cluster's worth of splats can miss the other entirely; coverage
+        // ordering must surface both clusters in any non-trivial prefix.
+        let n = 2000;
+        let rest_per = ShDegree::new(0).rest_floats_per_gaussian();
+        let positions: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let base = if i < n / 2 {
+                    Vec3::ZERO
+                } else {
+                    Vec3::splat(100.0)
+                };
+                let f = i as f32 * 0.013;
+                base + Vec3::new(f.sin(), f.cos(), (f * 0.5).sin())
+            })
+            .collect();
+        // Cluster A splats are large/bright, cluster B small/dim: importance
+        // alone would rank all of A before any of B.
+        let opacity: Vec<f32> = (0..n).map(|i| if i < n / 2 { 4.0 } else { -1.0 }).collect();
+        let scale: Vec<Vec3> = (0..n)
+            .map(|i| Vec3::splat(if i < n / 2 { 1.0 } else { -3.0 }))
+            .collect();
+        let g = Gaussians::new(
+            opacity,
+            positions,
+            (0..n).map(|_| [1.0, 0.0, 0.0, 0.0]).collect(),
+            scale,
+            (0..n).map(|_| Vec3::ZERO).collect(),
+            ShDegree::new(0),
+            vec![0.0; n * rest_per],
+        );
+        let order = coverage::coverage_order(&g);
+        let prefix = &order[..n / 10];
+        assert!(prefix.iter().any(|&i| i < n / 2), "cluster A missing");
+        assert!(prefix.iter().any(|&i| i >= n / 2), "cluster B missing");
     }
 }
