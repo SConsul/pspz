@@ -83,6 +83,13 @@ pub enum Ordering {
     /// thins uniformly instead of dropping a whole low-scoring region as a
     /// coherent hole. See [`coverage`].
     Coverage,
+    /// Coverage skeleton for the first `budget` fraction of splats, plain
+    /// importance for the tail. Best-of-both: no prefix hole at low fractions
+    /// (like [`Ordering::Coverage`]) while recovering dense-region detail at
+    /// high fractions (like [`Ordering::Importance`]). See [`coverage`].
+    CoverageHybrid {
+        budget: f32,
+    },
     Importance,
     Spatial {
         camera: ViewCamera,
@@ -243,6 +250,9 @@ const fn pq_flags(sh_degree: ShDegree) -> u8 {
 pub fn encode(gaussians: &Gaussians, tier_fracs: &[f32], ordering: &Ordering) -> Vec<u8> {
     match ordering {
         Ordering::Coverage => encode_progressive_coverage(gaussians, tier_fracs),
+        Ordering::CoverageHybrid { budget } => {
+            encode_progressive_coverage_hybrid(gaussians, *budget, tier_fracs)
+        }
         Ordering::Importance => encode_progressive(gaussians, None, 0.0, tier_fracs),
         Ordering::Spatial { camera, mode } => {
             encode_progressive_spatial(gaussians, camera, mode, tier_fracs)
@@ -284,6 +294,19 @@ fn encode_progressive(
 #[cfg(not(target_arch = "wasm32"))]
 fn encode_progressive_coverage(gaussians: &Gaussians, tier_fracs: &[f32]) -> Vec<u8> {
     let g = reorder(gaussians, &coverage::coverage_order(gaussians));
+    write_progressive_tiers(&g, tier_fracs, FLAG_SHUFFLE | pq_flags(g.sh_degree))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_progressive_coverage_hybrid(
+    gaussians: &Gaussians,
+    budget: f32,
+    tier_fracs: &[f32],
+) -> Vec<u8> {
+    let g = reorder(
+        gaussians,
+        &coverage::coverage_hybrid_order(gaussians, budget),
+    );
     write_progressive_tiers(&g, tier_fracs, FLAG_SHUFFLE | pq_flags(g.sh_degree))
 }
 
@@ -480,6 +503,38 @@ mod tests {
     fn coverage_order_deterministic() {
         let g = synthetic_scene(4000);
         assert_eq!(coverage::coverage_order(&g), coverage::coverage_order(&g));
+    }
+
+    #[test]
+    fn hybrid_prefix_is_coverage_skeleton() {
+        // A prefix ≤ budget must be the coverage permutation verbatim, so it
+        // inherits coverage's voxel-spanning guarantee (≥1 splat from every
+        // occupied voxel coverage's prefix reaches), and the whole thing is a
+        // valid permutation.
+        let n = 4000;
+        let g = synthetic_scene(n);
+        let budget = 0.25;
+        let cov = coverage::coverage_order(&g);
+        let hybrid = coverage::coverage_hybrid_order(&g, budget);
+        let skeleton_count = (n as f32 * budget).round() as usize;
+        assert_eq!(hybrid[..skeleton_count], cov[..skeleton_count]);
+        let mut sorted = hybrid.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..n).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn hybrid_round_trip() {
+        let n = 4000;
+        let g = synthetic_scene(n);
+        let bytes = encode(
+            &g,
+            DEFAULT_TIER_FRACS,
+            &Ordering::CoverageHybrid { budget: 0.33 },
+        );
+        assert_eq!(&bytes[0..4], &MAGIC);
+        let back = read_bytes(&bytes);
+        assert_eq!(back.count(), n);
     }
 
     #[test]

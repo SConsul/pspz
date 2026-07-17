@@ -129,3 +129,32 @@ pub(super) fn coverage_order(g: &Gaussians) -> Vec<usize> {
     });
     order
 }
+
+/// Coverage skeleton for the first `budget` fraction, plain importance tail.
+///
+/// Pure [`coverage_order`] keeps a spatially-uniform skeleton at every prefix,
+/// which avoids a coherent prefix hole but defers dense-region fine detail into
+/// the tail — so large prefixes lose PSNR to plain importance. This splices the
+/// two: the first `round(budget · N)` splats are the coverage permutation (the
+/// most spatially-representative fraction, in coverage order), and the tail is
+/// the remaining splats by descending [`super::raw_importance`]. A prefix
+/// ≤ `budget` is therefore identical to coverage's (no hole); by 100 % the
+/// importance-ordered tail restores the dense detail coverage alone defers.
+pub(super) fn coverage_hybrid_order(g: &Gaussians, budget: f32) -> Vec<usize> {
+    let n = g.count();
+    assert!(n > 0);
+    assert!((0.0..=1.0).contains(&budget));
+    let cov = coverage_order(g);
+    let skeleton_count = ((n as f32 * budget).round() as usize).min(n);
+
+    let mut in_skeleton = vec![false; n];
+    for &i in &cov[..skeleton_count] {
+        in_skeleton[i] = true;
+    }
+    let imp: Vec<f32> = (0..n).map(|i| super::raw_importance(g, i)).collect();
+    let mut order = cov[..skeleton_count].to_vec();
+    let mut tail: Vec<usize> = (0..n).filter(|&i| !in_skeleton[i]).collect();
+    tail.sort_unstable_by(|&a, &b| imp[b].total_cmp(&imp[a]).then(a.cmp(&b)));
+    order.extend(tail);
+    order
+}
