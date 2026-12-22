@@ -1,7 +1,8 @@
 [workspace]
 
 [package]
-authors = ["Sarthak <sarthak@maticrobots.com>"]
+authors = ["Sarthak Consul <sarthakconsul@gmail.com>"]
+description = "Progressive, tiered gaussian splat codec built on SPZ v4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 name = "pspz"
@@ -14,10 +15,10 @@ missing_const_for_fn = "warn"
 new_without_default = "allow"
 
 [dependencies]
-gaussamer-types = { git = "ssh://git@github.com/SConsul/gaussamer.git", version = "0.1.0" }
+gaussamer-types = "0.1.0"
 glam = { version = "0.29", features = ["bytemuck"] }
 rayon = "1.10"
-spz4 = { git = "ssh://git@github.com/SConsul/spz.git", version = "0.1.0" }
+spz4 = "0.1.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 memmap2 = "0.9"
