@@ -97,9 +97,9 @@ pub(super) fn coverage_order(g: &Gaussians) -> Vec<usize> {
     let imp: Vec<f32> = (0..n).map(|i| super::raw_importance(g, i)).collect();
 
     let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
-    for i in 0..n {
+    for (i, &position) in g.positions.iter().enumerate() {
         buckets
-            .entry(voxel_index(g.positions[i], bmin, inv, dims))
+            .entry(voxel_index(position, bmin, inv, dims))
             .or_default()
             .push(i);
     }
