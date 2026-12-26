@@ -36,7 +36,7 @@ enum State {
         tier_fed: usize,
         /// Created on the current tier's first compressed byte (sized from
         /// its TOC entry); `None` between tiers.
-        decomp: Option<PushDecompressor>,
+        decomp: Option<Box<PushDecompressor>>,
     },
     Done,
 }
@@ -114,7 +114,9 @@ impl StreamingDecoder {
                     let take = (tier.compressed_size - *tier_fed).min(chunk.len());
                     assert!(take > 0, "streaming decoder stalled");
                     decomp
-                        .get_or_insert_with(|| PushDecompressor::new(tier.uncompressed_size))
+                        .get_or_insert_with(|| {
+                            Box::new(PushDecompressor::new(tier.uncompressed_size))
+                        })
                         .push(&chunk[..take]);
                     *tier_fed += take;
                     chunk = &chunk[take..];

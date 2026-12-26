@@ -146,7 +146,9 @@ fn kmeans(data: &[u8], k: usize) -> (Vec<u8>, Vec<u8>) {
     // run over this (bounded) set, the final assignment over all points.
     let stride = n.div_ceil(TRAIN_SAMPLE_CAP);
     let train: Vec<u8> = data
-        .chunks_exact(SUBSPACE_DIM)
+        .as_chunks::<SUBSPACE_DIM>()
+        .0
+        .iter()
         .step_by(stride)
         .flatten()
         .copied()
