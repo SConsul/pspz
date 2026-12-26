@@ -11,6 +11,12 @@ pub(super) const SUBSPACE_DIM: usize = 5;
 pub(super) const NUM_CENTROIDS: usize = 256;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_ITERS: usize = 25;
+/// Cap on the point count used to train centroids. Above this, Lloyd
+/// iterations run on a deterministic stride-decimated subset (final
+/// assignment still covers every point), bounding k-means cost on large
+/// tiers where the full O(n·k·iters) sweep dominated encode time.
+#[cfg(not(target_arch = "wasm32"))]
+const TRAIN_SAMPLE_CAP: usize = 65_536;
 
 pub(super) const fn codebook_bytes(rest_per: usize) -> usize {
     (rest_per / SUBSPACE_DIM) * NUM_CENTROIDS * SUBSPACE_DIM
@@ -55,6 +61,7 @@ pub(super) fn encode(sh_bytes: &[u8], rest_per: usize) -> (Vec<u8>, Vec<u8>) {
     (codebook, indices)
 }
 
+#[cfg(test)]
 pub(super) fn decode(codebook: &[u8], indices: &[u8], n: usize, rest_per: usize) -> Vec<u8> {
     assert_eq!(rest_per % SUBSPACE_DIM, 0);
     let num_sub = rest_per / SUBSPACE_DIM;
@@ -74,6 +81,35 @@ pub(super) fn decode(codebook: &[u8], indices: &[u8], n: usize, rest_per: usize)
     out
 }
 
+/// Reconstruct SH-rest coefficients straight into `dst` as dequantized
+/// f32s, fusing the codebook gather with spz4's SH dequant so no unpacked
+/// per-tier byte buffer is materialized. Used by the eager decode path.
+pub(super) fn decode_sh_into(
+    codebook: &[u8],
+    indices: &[u8],
+    n: usize,
+    rest_per: usize,
+    dst: &mut [f32],
+) {
+    assert_eq!(rest_per % SUBSPACE_DIM, 0);
+    let num_sub = rest_per / SUBSPACE_DIM;
+    assert_eq!(codebook.len(), num_sub * NUM_CENTROIDS * SUBSPACE_DIM);
+    assert_eq!(indices.len(), n * num_sub);
+    assert_eq!(dst.len(), n * rest_per);
+
+    for s in 0..num_sub {
+        let cb_base = s * NUM_CENTROIDS * SUBSPACE_DIM;
+        for i in 0..n {
+            let idx = indices[s * n + i] as usize;
+            let src = cb_base + idx * SUBSPACE_DIM;
+            let out = i * rest_per + s * SUBSPACE_DIM;
+            for d in 0..SUBSPACE_DIM {
+                dst[out + d] = spz4::dequant_sh(codebook[src + d]);
+            }
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn dist_sq(a: &[u8], b: &[u8]) -> u32 {
     a.iter()
@@ -86,23 +122,48 @@ fn dist_sq(a: &[u8], b: &[u8]) -> u32 {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn nearest_centroid(p: &[u8], centroids: &[u8], k: usize) -> u8 {
+    let mut best_c = 0u8;
+    let mut best_d = u32::MAX;
+    for c in 0..k {
+        let d = dist_sq(p, &centroids[c * SUBSPACE_DIM..(c + 1) * SUBSPACE_DIM]);
+        if d < best_d {
+            best_d = d;
+            best_c = c as u8;
+        }
+    }
+    best_c
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[expect(clippy::needless_range_loop)]
 fn kmeans(data: &[u8], k: usize) -> (Vec<u8>, Vec<u8>) {
     let n = data.len() / SUBSPACE_DIM;
     assert!(n > 0);
     assert!(k > 0 && k <= NUM_CENTROIDS && k <= n);
 
-    let point = |i: usize| &data[i * SUBSPACE_DIM..(i + 1) * SUBSPACE_DIM];
+    // Deterministic stride-decimated training subset; Lloyd iterations
+    // run over this (bounded) set, the final assignment over all points.
+    let stride = n.div_ceil(TRAIN_SAMPLE_CAP);
+    let train: Vec<u8> = data
+        .chunks_exact(SUBSPACE_DIM)
+        .step_by(stride)
+        .flatten()
+        .copied()
+        .collect();
+    let m = train.len() / SUBSPACE_DIM;
+    assert!(k <= m);
+    let point = |i: usize| &train[i * SUBSPACE_DIM..(i + 1) * SUBSPACE_DIM];
 
     // k-centers init (deterministic k-means++)
     let mut centroids = vec![0u8; k * SUBSPACE_DIM];
     centroids[..SUBSPACE_DIM].copy_from_slice(point(0));
-    let mut min_dists = vec![u32::MAX; n];
+    let mut min_dists = vec![u32::MAX; m];
     for c in 1..k {
         let prev = &centroids[(c - 1) * SUBSPACE_DIM..c * SUBSPACE_DIM];
         let mut best_i = 0;
         let mut best_d = 0u32;
-        for i in 0..n {
+        for i in 0..m {
             let d = dist_sq(point(i), prev);
             min_dists[i] = min_dists[i].min(d);
             if min_dists[i] > best_d {
@@ -113,20 +174,11 @@ fn kmeans(data: &[u8], k: usize) -> (Vec<u8>, Vec<u8>) {
         centroids[c * SUBSPACE_DIM..(c + 1) * SUBSPACE_DIM].copy_from_slice(point(best_i));
     }
 
-    let mut assigns = vec![0u8; n];
+    let mut assigns = vec![0u8; m];
     for _iter in 0..MAX_ITERS {
         let mut changed = false;
-        for i in 0..n {
-            let p = point(i);
-            let mut best_c = 0u8;
-            let mut best_d = u32::MAX;
-            for c in 0..k {
-                let d = dist_sq(p, &centroids[c * SUBSPACE_DIM..(c + 1) * SUBSPACE_DIM]);
-                if d < best_d {
-                    best_d = d;
-                    best_c = c as u8;
-                }
-            }
+        for i in 0..m {
+            let best_c = nearest_centroid(point(i), &centroids, k);
             if assigns[i] != best_c {
                 assigns[i] = best_c;
                 changed = true;
@@ -135,11 +187,11 @@ fn kmeans(data: &[u8], k: usize) -> (Vec<u8>, Vec<u8>) {
 
         let mut sums = vec![0u64; k * SUBSPACE_DIM];
         let mut counts = vec![0u32; k];
-        for i in 0..n {
+        for i in 0..m {
             let c = assigns[i] as usize;
             counts[c] += 1;
             for d in 0..SUBSPACE_DIM {
-                sums[c * SUBSPACE_DIM + d] += data[i * SUBSPACE_DIM + d] as u64;
+                sums[c * SUBSPACE_DIM + d] += train[i * SUBSPACE_DIM + d] as u64;
             }
         }
         for c in 0..k {
@@ -156,7 +208,11 @@ fn kmeans(data: &[u8], k: usize) -> (Vec<u8>, Vec<u8>) {
         }
     }
 
-    (centroids, assigns)
+    let full_assigns = data
+        .par_chunks_exact(SUBSPACE_DIM)
+        .map(|p| nearest_centroid(p, &centroids, k))
+        .collect();
+    (centroids, full_assigns)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

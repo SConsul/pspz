@@ -11,18 +11,31 @@
 //!
 //! Layered on top of the Niantic SPZ v4 per-stream encodings from [`spz4`].
 
+#[cfg(not(target_arch = "wasm32"))]
+mod coverage;
+mod decode;
 mod pq;
+mod stream;
+mod zstd_push;
 
-use gaussamer_types::{Gaussians, ShDegree};
-use glam::Vec3;
-use spz4::{
-    FRACTIONAL_BITS, byte_unshuffle, decode_alphas, decode_colors, decode_positions,
-    decode_rotations, decode_rotations_compact, decode_scales, decode_sh, decompress,
+#[cfg(not(target_arch = "wasm32"))]
+pub use decode::read_file;
+pub use decode::{
+    ProgAccum, ProgHeader, ProgTier, decode_tier, decode_tier_into, parse_header, read_bytes,
 };
+pub use stream::{StreamEvent, StreamingDecoder};
+
+#[cfg(not(target_arch = "wasm32"))]
+use gaussamer_types::{Gaussians, ShDegree};
+#[cfg(not(target_arch = "wasm32"))]
+use glam::Vec3;
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use spz4::{
-    byte_shuffle, encode_alphas, encode_colors, encode_positions, encode_rotations_compact,
-    encode_scales, encode_sh, morton_order_slice, sparsify_sh, zstd_compress,
+    FRACTIONAL_BITS, byte_shuffle, encode_alphas, encode_colors, encode_positions,
+    encode_rotations_compact, encode_scales, encode_sh, morton_order_slice, sparsify_sh,
+    zstd_compress,
 };
 
 pub const MAGIC: [u8; 4] = *b"NGPR";
@@ -65,6 +78,18 @@ pub enum SpatialMode {
 /// spatial modes.
 #[cfg(not(target_arch = "wasm32"))]
 pub enum Ordering {
+    /// Grid-stratified importance: guarantees every occupied region of the
+    /// scene bbox contributes its best splats to early tiers, so a K<N prefix
+    /// thins uniformly instead of dropping a whole low-scoring region as a
+    /// coherent hole. See [`coverage`].
+    Coverage,
+    /// Coverage skeleton for the first `budget` fraction of splats, plain
+    /// importance for the tail. Best-of-both: no prefix hole at low fractions
+    /// (like [`Ordering::Coverage`]) while recovering dense-region detail at
+    /// high fractions (like [`Ordering::Importance`]). See [`coverage`].
+    CoverageHybrid {
+        budget: f32,
+    },
     Importance,
     Spatial {
         camera: ViewCamera,
@@ -76,207 +101,20 @@ pub enum Ordering {
     },
 }
 
-/// One tier's TOC entry: splat count + compressed/uncompressed byte sizes,
-/// plus the file offset of its compressed blob.
-#[derive(Clone, Copy, Debug)]
-pub struct ProgTier {
-    pub count: usize,
-    pub file_offset: usize,
-    pub compressed_size: usize,
-    pub uncompressed_size: usize,
-}
-
-/// Parsed `NGPR` header + tier TOC.
-#[derive(Clone, Debug)]
-pub struct ProgHeader {
-    pub flags: u8,
-    pub num_points: usize,
-    pub sh_degree: ShDegree,
-    pub tiers: Vec<ProgTier>,
-}
-
-/// Growing per-attribute accumulators for progressive decode.
-#[derive(Default)]
-pub struct ProgAccum {
-    pub positions: Vec<Vec3>,
-    pub opacity: Vec<f32>,
-    pub sh_dc: Vec<Vec3>,
-    pub scale: Vec<Vec3>,
-    pub rotation: Vec<[f32; 4]>,
-    pub sh_rest: Vec<f32>,
-}
-
-impl ProgAccum {
-    /// Clone the splats decoded so far into a renderer-shaped
-    /// [`Gaussians`], leaving the accumulator to keep growing as later
-    /// tiers arrive. Used by the streaming path to push each cumulative
-    /// refinement to the viewer.
-    pub fn snapshot(&self, sh_degree: ShDegree) -> Gaussians {
-        Gaussians::new(
-            self.opacity.clone(),
-            self.positions.clone(),
-            self.rotation.clone(),
-            self.scale.clone(),
-            self.sh_dc.clone(),
-            sh_degree,
-            self.sh_rest.clone(),
-        )
-    }
-
-    pub fn into_gaussians(self, sh_degree: ShDegree) -> Gaussians {
-        Gaussians::new(
-            self.opacity,
-            self.positions,
-            self.rotation,
-            self.scale,
-            self.sh_dc,
-            sh_degree,
-            self.sh_rest,
-        )
-    }
-}
-
-pub fn parse_header(bytes: &[u8]) -> ProgHeader {
-    assert!(bytes.len() >= HEADER_BYTES, "NGPR header truncated");
-    assert_eq!(&bytes[0..4], &MAGIC, "NGPR magic mismatch");
-    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    assert_eq!(version, VERSION, "only NGPR v1 supported");
-    let num_points = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    let sh_degree = ShDegree::new(bytes[12]);
-    let num_tiers = bytes[13] as usize;
-    let flags = bytes[14];
-    let toc_len = num_tiers * 12;
-    assert!(bytes.len() >= HEADER_BYTES + toc_len, "NGPR TOC truncated");
-    let mut tiers = Vec::with_capacity(num_tiers);
-    let mut cursor = HEADER_BYTES + toc_len;
-    for i in 0..num_tiers {
-        let o = HEADER_BYTES + i * 12;
-        let count = u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()) as usize;
-        let comp = u32::from_le_bytes(bytes[o + 4..o + 8].try_into().unwrap()) as usize;
-        let uncomp = u32::from_le_bytes(bytes[o + 8..o + 12].try_into().unwrap()) as usize;
-        tiers.push(ProgTier {
-            count,
-            file_offset: cursor,
-            compressed_size: comp,
-            uncompressed_size: uncomp,
-        });
-        cursor += comp;
-    }
-    ProgHeader {
-        flags,
-        num_points,
-        sh_degree,
-        tiers,
-    }
-}
-
-/// Decode one decompressed tier blob (attribute-major) and append its
-/// splats to the accumulators. Shared by the eager reader and the
-/// streaming web path.
-pub fn decode_tier_into(
-    raw: &[u8],
-    tier: &ProgTier,
-    sh_degree: ShDegree,
-    flags: u8,
-    acc: &mut ProgAccum,
-) {
-    let tc = tier.count;
-    let rest_per = sh_degree.rest_floats_per_gaussian();
-    let fixed_scale = 1.0 / (1u32 << FRACTIONAL_BITS) as f32;
-    let (mut o, take) = (0usize, |o: &mut usize, n: usize| {
-        let s = *o;
-        *o += n;
-        s..*o
-    });
-    let pos = take(&mut o, tc * 9);
-    let alpha = take(&mut o, tc);
-    let color = take(&mut o, tc * 3);
-    let scale = take(&mut o, tc * 3);
-    let rot = take(&mut o, tc * 4);
-    let non_sh_bytes = o;
-    let expected_pq = non_sh_bytes + pq::codebook_bytes(rest_per) + pq::indices_bytes(tc, rest_per);
-    let use_pq = flags & FLAG_PQ != 0 && rest_per > 0 && raw.len() == expected_pq;
-    let sh = if use_pq {
-        let cb = take(&mut o, pq::codebook_bytes(rest_per));
-        let idx = take(&mut o, pq::indices_bytes(tc, rest_per));
-        (cb, idx)
-    } else {
-        let r = take(&mut o, tc * rest_per);
-        (r.clone(), r)
-    };
-    assert_eq!(o, raw.len(), "NGPR tier blob size mismatch");
-    if flags & FLAG_SHUFFLE != 0 {
-        let pos_us = byte_unshuffle(&raw[pos], 9);
-        let color_us = byte_unshuffle(&raw[color], 3);
-        let scale_us = byte_unshuffle(&raw[scale], 3);
-        let rot_us = byte_unshuffle(&raw[rot], 4);
-        acc.positions
-            .extend(decode_positions(&pos_us, tc, fixed_scale));
-        acc.opacity.extend(decode_alphas(&raw[alpha], tc));
-        acc.sh_dc.extend(decode_colors(&color_us, tc));
-        acc.scale.extend(decode_scales(&scale_us, tc));
-        acc.rotation.extend(decode_rotations_compact(&rot_us, tc));
-    } else {
-        acc.positions
-            .extend(decode_positions(&raw[pos], tc, fixed_scale));
-        acc.opacity.extend(decode_alphas(&raw[alpha], tc));
-        acc.sh_dc.extend(decode_colors(&raw[color], tc));
-        acc.scale.extend(decode_scales(&raw[scale], tc));
-        acc.rotation.extend(decode_rotations(&raw[rot], tc));
-    }
-    if use_pq {
-        let sh_bytes = pq::decode(&raw[sh.0], &raw[sh.1], tc, rest_per);
-        acc.sh_rest.extend(decode_sh(&sh_bytes, tc, rest_per));
-    } else {
-        acc.sh_rest.extend(decode_sh(&raw[sh.0], tc, rest_per));
-    }
-}
-
-/// Decompress one tier's compressed blob and append its splats to `acc`.
-/// The streaming web path calls this once per tier as bytes arrive,
-/// pushing the growing `acc` to the viewer between calls.
-pub fn decode_tier(
-    compressed: &[u8],
-    tier: &ProgTier,
-    sh_degree: ShDegree,
-    flags: u8,
-    acc: &mut ProgAccum,
-) {
-    let raw = decompress(compressed, tier.uncompressed_size);
-    decode_tier_into(&raw, tier, sh_degree, flags, acc);
-}
-
-/// Eager full decode of an `NGPR` file (all tiers concatenated). Native
-/// + wasm; the streaming web path decodes tier-by-tier instead.
-pub fn read_bytes(bytes: &[u8]) -> Gaussians {
-    let header = parse_header(bytes);
-    let mut acc = ProgAccum::default();
-    for tier in &header.tiers {
-        let raw = decompress(
-            &bytes[tier.file_offset..tier.file_offset + tier.compressed_size],
-            tier.uncompressed_size,
-        );
-        decode_tier_into(&raw, tier, header.sh_degree, header.flags, &mut acc);
-    }
-    assert_eq!(
-        acc.positions.len(),
-        header.num_points,
-        "NGPR count mismatch"
-    );
-    acc.into_gaussians(header.sh_degree)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn read_file(path: &std::path::Path) -> Gaussians {
-    let file = std::fs::File::open(path).unwrap();
-    let mmap = unsafe { memmap2::Mmap::map(&file).unwrap() };
-    read_bytes(&mmap)
-}
-
 // ---------------------------------------------------------------------------
 // Encoder path — native-only. The `to_pspz` CLI + tests are the only
 // callers; the web viewer decodes but never encodes.
 // ---------------------------------------------------------------------------
+
+/// Per-splat importance: `ln(sigmoid(opacity)) + Σ log-scale − min log-scale`
+/// = log-space opacity × footprint-area (the two largest scale axes).
+#[cfg(not(target_arch = "wasm32"))]
+fn raw_importance(g: &Gaussians, i: usize) -> f32 {
+    let p = 1.0 / (1.0 + (-g.opacity[i]).exp());
+    let s = g.scale[i];
+    let min_scale = s.x.min(s.y).min(s.z);
+    p.ln() + s.x + s.y + s.z - min_scale
+}
 
 /// Descending importance permutation: most visually significant splats
 /// first. Score = `sigmoid(opacity) · exp(Σ log-scale)` (coverage-weighted
@@ -289,10 +127,7 @@ pub fn read_file(path: &std::path::Path) -> Gaussians {
 #[cfg(not(target_arch = "wasm32"))]
 fn importance_order(g: &Gaussians, camera_eye: Option<Vec3>, dist_weight: f32) -> Vec<usize> {
     let log_score = |i: usize| -> f32 {
-        let p = 1.0 / (1.0 + (-g.opacity[i]).exp());
-        let s = g.scale[i];
-        let min_scale = s.x.min(s.y).min(s.z);
-        let base = p.ln() + s.x + s.y + s.z - min_scale;
+        let base = raw_importance(g, i);
         match camera_eye {
             Some(eye) => {
                 let dist = (g.positions[i] - eye).length().max(0.01);
@@ -308,12 +143,7 @@ fn importance_order(g: &Gaussians, camera_eye: Option<Vec3>, dist_weight: f32) -
 
 #[cfg(not(target_arch = "wasm32"))]
 fn spatial_importance_order(g: &Gaussians, camera: &ViewCamera, mode: &SpatialMode) -> Vec<usize> {
-    let base_score = |i: usize| -> f32 {
-        let p = 1.0 / (1.0 + (-g.opacity[i]).exp());
-        let s = g.scale[i];
-        let min_scale = s.x.min(s.y).min(s.z);
-        p.ln() + s.x + s.y + s.z - min_scale
-    };
+    let base_score = |i: usize| -> f32 { raw_importance(g, i) };
     let spatial_score = |i: usize, weight: f32| -> f32 {
         let base = base_score(i);
         let to_splat = g.positions[i] - camera.eye;
@@ -419,6 +249,10 @@ const fn pq_flags(sh_degree: ShDegree) -> u8 {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn encode(gaussians: &Gaussians, tier_fracs: &[f32], ordering: &Ordering) -> Vec<u8> {
     match ordering {
+        Ordering::Coverage => encode_progressive_coverage(gaussians, tier_fracs),
+        Ordering::CoverageHybrid { budget } => {
+            encode_progressive_coverage_hybrid(gaussians, *budget, tier_fracs)
+        }
         Ordering::Importance => encode_progressive(gaussians, None, 0.0, tier_fracs),
         Ordering::Spatial { camera, mode } => {
             encode_progressive_spatial(gaussians, camera, mode, tier_fracs)
@@ -458,6 +292,25 @@ fn encode_progressive(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn encode_progressive_coverage(gaussians: &Gaussians, tier_fracs: &[f32]) -> Vec<u8> {
+    let g = reorder(gaussians, &coverage::coverage_order(gaussians));
+    write_progressive_tiers(&g, tier_fracs, FLAG_SHUFFLE | pq_flags(g.sh_degree))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_progressive_coverage_hybrid(
+    gaussians: &Gaussians,
+    budget: f32,
+    tier_fracs: &[f32],
+) -> Vec<u8> {
+    let g = reorder(
+        gaussians,
+        &coverage::coverage_hybrid_order(gaussians, budget),
+    );
+    write_progressive_tiers(&g, tier_fracs, FLAG_SHUFFLE | pq_flags(g.sh_degree))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn encode_progressive_spatial(
     gaussians: &Gaussians,
     camera: &ViewCamera,
@@ -475,6 +328,67 @@ fn encode_progressive_spatial(
     )
 }
 
+/// Encode one tier `[s, e)`: morton-reorder, quantize + byte-shuffle every
+/// attribute, and emit one ZSTD blob. Large tiers pick the smaller of the
+/// PQ and plain SH encodings; the returned triple is
+/// `(splat_count, uncompressed_len, compressed_blob)`.
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_tier(
+    g: &Gaussians,
+    s: usize,
+    e: usize,
+    rest_per: usize,
+    fixed_scale: f32,
+    flags: u8,
+) -> (usize, usize, Vec<u8>) {
+    let morton = morton_order_slice(&g.positions[s..e]);
+    let positions: Vec<Vec3> = morton.iter().map(|&i| g.positions[s + i]).collect();
+    let opacity: Vec<f32> = morton.iter().map(|&i| g.opacity[s + i]).collect();
+    let sh_dc: Vec<Vec3> = morton.iter().map(|&i| g.sh_dc[s + i]).collect();
+    let scale: Vec<Vec3> = morton.iter().map(|&i| g.scale[s + i]).collect();
+    let rotation: Vec<[f32; 4]> = morton.iter().map(|&i| g.rotation[s + i]).collect();
+    let sh_tier: Vec<f32> = morton
+        .iter()
+        .flat_map(|&i| {
+            let base = (s + i) * rest_per;
+            g.sh_rest[base..base + rest_per].iter().copied()
+        })
+        .collect();
+    let sh_encoded = encode_sh(&sparsify_sh(&sh_tier));
+    let mut non_sh = Vec::new();
+    non_sh.extend_from_slice(&byte_shuffle(&encode_positions(&positions, fixed_scale), 9));
+    non_sh.extend_from_slice(&encode_alphas(&opacity));
+    non_sh.extend_from_slice(&byte_shuffle(&encode_colors(&sh_dc), 3));
+    non_sh.extend_from_slice(&byte_shuffle(&encode_scales(&scale), 3));
+    non_sh.extend_from_slice(&byte_shuffle(&encode_rotations_compact(&rotation), 4));
+
+    let tier_count = e - s;
+    let try_pq = flags & FLAG_PQ != 0 && tier_count >= 100_000;
+    if try_pq {
+        let (codebook, indices) = pq::encode(&sh_encoded, rest_per);
+        let mut raw_pq = non_sh.clone();
+        raw_pq.extend_from_slice(&codebook);
+        raw_pq.extend_from_slice(&indices);
+        let mut raw_plain = non_sh;
+        raw_plain.extend_from_slice(&sh_encoded);
+
+        // Compress both candidates concurrently: on the big tiers the plain
+        // blob dominates the whole encode's critical path, so overlapping
+        // the (smaller) PQ blob with it is free.
+        let (comp_pq, comp_plain) =
+            rayon::join(|| zstd_compress(&raw_pq), || zstd_compress(&raw_plain));
+        if comp_pq.len() * 10 < comp_plain.len() * 9 {
+            (tier_count, raw_pq.len(), comp_pq)
+        } else {
+            (tier_count, raw_plain.len(), comp_plain)
+        }
+    } else {
+        non_sh.extend_from_slice(&sh_encoded);
+        let comp = zstd_compress(&non_sh);
+        (tier_count, non_sh.len(), comp)
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn write_progressive_tiers(g: &Gaussians, fracs: &[f32], flags: u8) -> Vec<u8> {
     let count = g.count();
@@ -483,55 +397,13 @@ fn write_progressive_tiers(g: &Gaussians, fracs: &[f32], flags: u8) -> Vec<u8> {
     let fixed_scale = (1u32 << FRACTIONAL_BITS) as f32;
     let bounds = prog_tier_bounds(count, fracs);
 
-    let mut tiers: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-    for w in bounds.windows(2) {
-        let (s, e) = (w[0], w[1]);
-        let morton = morton_order_slice(&g.positions[s..e]);
-        let positions: Vec<Vec3> = morton.iter().map(|&i| g.positions[s + i]).collect();
-        let opacity: Vec<f32> = morton.iter().map(|&i| g.opacity[s + i]).collect();
-        let sh_dc: Vec<Vec3> = morton.iter().map(|&i| g.sh_dc[s + i]).collect();
-        let scale: Vec<Vec3> = morton.iter().map(|&i| g.scale[s + i]).collect();
-        let rotation: Vec<[f32; 4]> = morton.iter().map(|&i| g.rotation[s + i]).collect();
-        let sh_tier: Vec<f32> = morton
-            .iter()
-            .flat_map(|&i| {
-                let base = (s + i) * rest_per;
-                g.sh_rest[base..base + rest_per].iter().copied()
-            })
-            .collect();
-        let sh_sparse = sparsify_sh(&sh_tier);
-        let sh_encoded = encode_sh(&sh_sparse);
-        let mut non_sh = Vec::new();
-        non_sh.extend_from_slice(&byte_shuffle(&encode_positions(&positions, fixed_scale), 9));
-        non_sh.extend_from_slice(&encode_alphas(&opacity));
-        non_sh.extend_from_slice(&byte_shuffle(&encode_colors(&sh_dc), 3));
-        non_sh.extend_from_slice(&byte_shuffle(&encode_scales(&scale), 3));
-        non_sh.extend_from_slice(&byte_shuffle(&encode_rotations_compact(&rotation), 4));
-        let tier_count = e - s;
-        let try_pq = flags & FLAG_PQ != 0 && tier_count >= 100_000;
-        let (uncomp_len, comp) = if try_pq {
-            let (codebook, indices) = pq::encode(&sh_encoded, rest_per);
-            let mut raw_pq = non_sh.clone();
-            raw_pq.extend_from_slice(&codebook);
-            raw_pq.extend_from_slice(&indices);
-            let comp_pq = zstd_compress(&raw_pq);
-
-            let mut raw_plain = non_sh;
-            raw_plain.extend_from_slice(&sh_encoded);
-            let comp_plain = zstd_compress(&raw_plain);
-
-            if comp_pq.len() * 10 < comp_plain.len() * 9 {
-                (raw_pq.len(), comp_pq)
-            } else {
-                (raw_plain.len(), comp_plain)
-            }
-        } else {
-            non_sh.extend_from_slice(&sh_encoded);
-            let comp = zstd_compress(&non_sh);
-            (non_sh.len(), comp)
-        };
-        tiers.push((e - s, uncomp_len, comp));
-    }
+    // Tiers are independent; compress them in parallel. The last (largest)
+    // tier bounds the makespan, so smaller tiers ride along on spare cores.
+    let ranges: Vec<(usize, usize)> = bounds.windows(2).map(|w| (w[0], w[1])).collect();
+    let tiers: Vec<(usize, usize, Vec<u8>)> = ranges
+        .par_iter()
+        .map(|&(s, e)| encode_tier(g, s, e, rest_per, fixed_scale, flags))
+        .collect();
 
     let num_tiers = tiers.len() as u8;
     let body: usize = tiers.iter().map(|t| t.2.len()).sum();
@@ -593,5 +465,114 @@ mod tests {
         for &o in &back.opacity {
             assert!(o.is_finite());
         }
+    }
+
+    fn synthetic_scene(n: usize) -> Gaussians {
+        let rest_per = ShDegree::new(3).rest_floats_per_gaussian();
+        Gaussians::new(
+            (0..n).map(|i| (i as f32 / n as f32) * 2.0 - 1.0).collect(),
+            (0..n)
+                .map(|i| {
+                    let f = i as f32 * 0.02;
+                    Vec3::new(f.sin() * 4.0, f.cos() * 4.0, f * 0.05)
+                })
+                .collect(),
+            (0..n).map(|_| [1.0, 0.0, 0.0, 0.0]).collect(),
+            (0..n)
+                .map(|i| Vec3::splat((i as f32 % 5.0) - 2.0))
+                .collect(),
+            (0..n).map(|_| Vec3::new(0.3, -0.1, 0.5)).collect(),
+            ShDegree::new(3),
+            (0..n * rest_per)
+                .map(|i| (i as f32 * 0.001).sin())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn coverage_round_trip() {
+        let n = 4000;
+        let g = synthetic_scene(n);
+        let bytes = encode(&g, DEFAULT_TIER_FRACS, &Ordering::Coverage);
+        assert_eq!(&bytes[0..4], &MAGIC);
+        let back = read_bytes(&bytes);
+        assert_eq!(back.count(), n);
+    }
+
+    #[test]
+    fn coverage_order_deterministic() {
+        let g = synthetic_scene(4000);
+        assert_eq!(coverage::coverage_order(&g), coverage::coverage_order(&g));
+    }
+
+    #[test]
+    fn hybrid_prefix_is_coverage_skeleton() {
+        // A prefix ≤ budget must be the coverage permutation verbatim, so it
+        // inherits coverage's voxel-spanning guarantee (≥1 splat from every
+        // occupied voxel coverage's prefix reaches), and the whole thing is a
+        // valid permutation.
+        let n = 4000;
+        let g = synthetic_scene(n);
+        let budget = 0.25;
+        let cov = coverage::coverage_order(&g);
+        let hybrid = coverage::coverage_hybrid_order(&g, budget);
+        let skeleton_count = (n as f32 * budget).round() as usize;
+        assert_eq!(hybrid[..skeleton_count], cov[..skeleton_count]);
+        let mut sorted = hybrid.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..n).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn hybrid_round_trip() {
+        let n = 4000;
+        let g = synthetic_scene(n);
+        let bytes = encode(
+            &g,
+            DEFAULT_TIER_FRACS,
+            &Ordering::CoverageHybrid { budget: 0.33 },
+        );
+        assert_eq!(&bytes[0..4], &MAGIC);
+        let back = read_bytes(&bytes);
+        assert_eq!(back.count(), n);
+    }
+
+    #[test]
+    fn coverage_first_tier_spans_voxels() {
+        // Two dense clusters far apart: a pure-importance prefix that fits only
+        // one cluster's worth of splats can miss the other entirely; coverage
+        // ordering must surface both clusters in any non-trivial prefix.
+        let n = 2000;
+        let rest_per = ShDegree::new(0).rest_floats_per_gaussian();
+        let positions: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let base = if i < n / 2 {
+                    Vec3::ZERO
+                } else {
+                    Vec3::splat(100.0)
+                };
+                let f = i as f32 * 0.013;
+                base + Vec3::new(f.sin(), f.cos(), (f * 0.5).sin())
+            })
+            .collect();
+        // Cluster A splats are large/bright, cluster B small/dim: importance
+        // alone would rank all of A before any of B.
+        let opacity: Vec<f32> = (0..n).map(|i| if i < n / 2 { 4.0 } else { -1.0 }).collect();
+        let scale: Vec<Vec3> = (0..n)
+            .map(|i| Vec3::splat(if i < n / 2 { 1.0 } else { -3.0 }))
+            .collect();
+        let g = Gaussians::new(
+            opacity,
+            positions,
+            (0..n).map(|_| [1.0, 0.0, 0.0, 0.0]).collect(),
+            scale,
+            (0..n).map(|_| Vec3::ZERO).collect(),
+            ShDegree::new(0),
+            vec![0.0; n * rest_per],
+        );
+        let order = coverage::coverage_order(&g);
+        let prefix = &order[..n / 10];
+        assert!(prefix.iter().any(|&i| i < n / 2), "cluster A missing");
+        assert!(prefix.iter().any(|&i| i >= n / 2), "cluster B missing");
     }
 }

@@ -66,7 +66,7 @@ show each cumulative refinement:
 
 ```rust
 let header = pspz::parse_header(&buf);
-let mut acc = pspz::ProgAccum::default();
+let mut acc = pspz::ProgAccum::with_capacity(header.num_points, header.sh_degree);
 for tier in &header.tiers {
     let end = tier.file_offset + tier.compressed_size;
     read_until(&mut buf, end).await?;
