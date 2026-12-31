@@ -24,7 +24,9 @@ pub use decode::read_file;
 pub use decode::{
     ProgAccum, ProgHeader, ProgTier, decode_tier, decode_tier_into, parse_header, read_bytes,
 };
-pub use stream::{CompactEvent, StreamEvent, StreamingDecoder};
+pub use stream::{
+    CompactEvent, StreamEvent, StreamingDecoder, TierDecompressor, TierPiece, TierSplitter,
+};
 pub use tier::DecompressedTier;
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -10,11 +10,11 @@
 //! fires — the same per-tier `Gaussians` the eager web path builds today, so
 //! callers just forward deltas.
 
-use gaussamer_types::Gaussians;
+use gaussamer_types::{Gaussians, ShDegree};
 
 use crate::tier::DecompressedTier;
 use crate::zstd_push::PushDecompressor;
-use crate::{HEADER_BYTES, ProgHeader, parse_header};
+use crate::{HEADER_BYTES, ProgHeader, ProgTier, parse_header};
 
 /// Emitted by [`StreamingDecoder::extend`] as structure decodes.
 pub enum StreamEvent {
@@ -39,37 +39,159 @@ pub enum CompactEvent {
 }
 
 enum State {
-    Header {
-        buf: Vec<u8>,
-    },
-    Streaming {
-        header: ProgHeader,
-        tier_idx: usize,
-        tier_fed: usize,
-        /// Created on the current tier's first compressed byte (sized from
-        /// its TOC entry); `None` between tiers.
-        decomp: Option<Box<PushDecompressor>>,
-    },
+    Header { buf: Vec<u8> },
+    Tiers { index: usize, fed: usize },
     Done,
 }
 
-/// One-shot per-file decoder fed by network chunks. Not `Send` — designed to
-/// live on the thread that drives `fetch()` reads.
-pub struct StreamingDecoder {
-    state: State,
+/// Emitted by [`TierSplitter::extend`].
+pub enum TierPiece {
+    /// See [`StreamEvent::Header`].
+    Header(ProgHeader),
+    /// The next compressed bytes of a tier, for [`TierDecompressor::push`].
+    Bytes {
+        index: usize,
+        bytes: Vec<u8>,
+        is_last: bool,
+    },
 }
 
-impl StreamingDecoder {
+/// Finds the tiers in a stream of network chunks without decompressing them.
+///
+/// Every tier is an independent ZSTD frame, so callers may hand each one to its own
+/// [`TierDecompressor`] on another thread.
+pub struct TierSplitter {
+    state: State,
+    tiers: Vec<ProgTier>,
+}
+
+impl TierSplitter {
     pub fn new() -> Self {
         Self {
             state: State::Header {
                 buf: Vec::with_capacity(HEADER_BYTES),
             },
+            tiers: Vec::new(),
         }
     }
 
     pub const fn is_done(&self) -> bool {
         matches!(self.state, State::Done)
+    }
+
+    /// Consumes a chunk of network bytes. Panics after the final tier's last byte.
+    pub fn extend(&mut self, chunk: &[u8]) -> Vec<TierPiece> {
+        let mut pieces = Vec::new();
+        match &mut self.state {
+            State::Header { buf } => {
+                buf.extend_from_slice(chunk);
+                if buf.len() < HEADER_BYTES {
+                    return pieces;
+                }
+                let toc_end = HEADER_BYTES + buf[13] as usize * 12;
+                if buf.len() < toc_end {
+                    return pieces;
+                }
+                let header = parse_header(buf);
+                let tail = buf[toc_end..].to_vec();
+                self.tiers.clone_from(&header.tiers);
+                self.state = State::Tiers { index: 0, fed: 0 };
+                pieces.push(TierPiece::Header(header));
+                self.split(&tail, &mut pieces);
+            }
+            State::Tiers { .. } => self.split(chunk, &mut pieces),
+            State::Done => panic!("{} bytes after the final tier", chunk.len()),
+        }
+        pieces
+    }
+
+    fn split(&mut self, mut chunk: &[u8], pieces: &mut Vec<TierPiece>) {
+        while !chunk.is_empty() {
+            let State::Tiers { index, fed } = &mut self.state else {
+                panic!("{} bytes after the final tier", chunk.len());
+            };
+            let compressed_size = self.tiers[*index].compressed_size;
+            let (bytes, rest) = chunk.split_at((compressed_size - *fed).min(chunk.len()));
+            assert!(!bytes.is_empty());
+            chunk = rest;
+            *fed += bytes.len();
+            let is_last = *fed == compressed_size;
+            pieces.push(TierPiece::Bytes {
+                index: *index,
+                bytes: bytes.to_vec(),
+                is_last,
+            });
+            if is_last {
+                *index += 1;
+                *fed = 0;
+                if *index == self.tiers.len() {
+                    self.state = State::Done;
+                }
+            }
+        }
+    }
+}
+
+impl Default for TierSplitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Decompresses one tier from the pieces a [`TierSplitter`] finds.
+pub struct TierDecompressor {
+    flags: u8,
+    push: PushDecompressor,
+    sh_degree: ShDegree,
+    tier: ProgTier,
+}
+
+impl TierDecompressor {
+    pub fn new(header: &ProgHeader, index: usize) -> Self {
+        let tier = header.tiers[index];
+        Self {
+            flags: header.flags,
+            push: PushDecompressor::new(tier.uncompressed_size),
+            sh_degree: header.sh_degree,
+            tier,
+        }
+    }
+
+    pub fn push(&mut self, compressed: &[u8]) {
+        self.push.push(compressed);
+    }
+
+    /// Panics unless every piece of the tier was pushed.
+    pub fn finish(self) -> DecompressedTier {
+        let Self {
+            flags,
+            push,
+            sh_degree,
+            tier,
+        } = self;
+        DecompressedTier::new(push.finish(), tier, sh_degree, flags)
+    }
+}
+
+/// One-shot per-file decoder fed by network chunks, for callers with a single thread.
+pub struct StreamingDecoder {
+    header: Option<ProgHeader>,
+    splitter: TierSplitter,
+    /// The tier in progress; `None` between tiers.
+    tier: Option<Box<TierDecompressor>>,
+}
+
+impl StreamingDecoder {
+    pub fn new() -> Self {
+        Self {
+            header: None,
+            splitter: TierSplitter::new(),
+            tier: None,
+        }
+    }
+
+    pub const fn is_done(&self) -> bool {
+        self.splitter.is_done()
     }
 
     /// Consume a chunk of network bytes. Returns every event that fired
@@ -94,80 +216,29 @@ impl StreamingDecoder {
     /// [`DecompressedTier::batches`] keeps the peak low for large scenes.
     pub fn extend_compact(&mut self, chunk: &[u8]) -> Vec<CompactEvent> {
         let mut events = Vec::new();
-        // Header phase: accumulate until the full header + TOC parses, then
-        // stream whatever bytes of the first tier this chunk already carries.
-        let tail: Option<Vec<u8>> = match &mut self.state {
-            State::Header { buf } => {
-                buf.extend_from_slice(chunk);
-                if buf.len() < HEADER_BYTES {
-                    return events;
+        for piece in self.splitter.extend(chunk) {
+            match piece {
+                TierPiece::Header(header) => {
+                    self.header = Some(header.clone());
+                    events.push(CompactEvent::Header(header));
                 }
-                let toc_end = HEADER_BYTES + buf[13] as usize * 12;
-                if buf.len() < toc_end {
-                    return events;
+                TierPiece::Bytes {
+                    index,
+                    bytes,
+                    is_last,
+                } => {
+                    let header = self.header.as_ref().unwrap();
+                    self.tier
+                        .get_or_insert_with(|| Box::new(TierDecompressor::new(header, index)))
+                        .push(&bytes);
+                    if is_last {
+                        let tier = self.tier.take().unwrap().finish();
+                        events.push(CompactEvent::TierReady { index, tier });
+                    }
                 }
-                let header = parse_header(buf);
-                let tail = buf[toc_end..].to_vec();
-                events.push(CompactEvent::Header(header.clone()));
-                self.state = State::Streaming {
-                    header,
-                    tier_idx: 0,
-                    tier_fed: 0,
-                    decomp: None,
-                };
-                Some(tail)
             }
-            State::Streaming { .. } => None,
-            State::Done => panic!("StreamingDecoder::extend called after final tier"),
-        };
-        match tail {
-            Some(t) => self.feed_tiers(&t, &mut events),
-            None => self.feed_tiers(chunk, &mut events),
         }
         events
-    }
-
-    fn feed_tiers(&mut self, mut chunk: &[u8], events: &mut Vec<CompactEvent>) {
-        while !chunk.is_empty() {
-            let finished = match &mut self.state {
-                State::Streaming {
-                    header,
-                    tier_idx,
-                    tier_fed,
-                    decomp,
-                } => {
-                    let tier = header.tiers[*tier_idx];
-                    let sh_degree = header.sh_degree;
-                    let flags = header.flags;
-                    let n_tiers = header.tiers.len();
-                    let take = (tier.compressed_size - *tier_fed).min(chunk.len());
-                    assert!(take > 0, "streaming decoder stalled");
-                    decomp
-                        .get_or_insert_with(|| {
-                            Box::new(PushDecompressor::new(tier.uncompressed_size))
-                        })
-                        .push(&chunk[..take]);
-                    *tier_fed += take;
-                    chunk = &chunk[take..];
-                    if *tier_fed < tier.compressed_size {
-                        continue;
-                    }
-                    let raw = decomp.take().unwrap().finish();
-                    events.push(CompactEvent::TierReady {
-                        index: *tier_idx,
-                        tier: DecompressedTier::new(raw, tier, sh_degree, flags),
-                    });
-                    *tier_idx += 1;
-                    *tier_fed = 0;
-                    *tier_idx == n_tiers
-                }
-                State::Done => panic!("StreamingDecoder::extend fed bytes after final tier"),
-                State::Header { .. } => unreachable!("feed_tiers before header parsed"),
-            };
-            if finished {
-                self.state = State::Done;
-            }
-        }
     }
 }
 
