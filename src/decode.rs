@@ -130,18 +130,18 @@ pub fn parse_header(bytes: &[u8]) -> ProgHeader {
 ///
 /// `sh_cb`/`sh_idx` are the PQ codebook + index ranges when `use_pq`;
 /// otherwise both alias the single raw SH-rest byte range.
-struct TierLayout {
-    pos: Range<usize>,
-    alpha: Range<usize>,
-    color: Range<usize>,
-    scale: Range<usize>,
-    rot: Range<usize>,
-    sh_cb: Range<usize>,
-    sh_idx: Range<usize>,
-    use_pq: bool,
+pub(crate) struct TierLayout {
+    pub(crate) pos: Range<usize>,
+    pub(crate) alpha: Range<usize>,
+    pub(crate) color: Range<usize>,
+    pub(crate) scale: Range<usize>,
+    pub(crate) rot: Range<usize>,
+    pub(crate) sh_cb: Range<usize>,
+    pub(crate) sh_idx: Range<usize>,
+    pub(crate) use_pq: bool,
 }
 
-fn tier_layout(raw_len: usize, tc: usize, rest_per: usize, flags: u8) -> TierLayout {
+pub(crate) fn tier_layout(raw_len: usize, tc: usize, rest_per: usize, flags: u8) -> TierLayout {
     let mut o = 0usize;
     let take = |o: &mut usize, n: usize| {
         let s = *o;
