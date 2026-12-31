@@ -2,8 +2,8 @@ use gaussamer_types::{Gaussians, ShDegree};
 use glam::Vec3;
 
 use crate::{
-    CompactEvent, DEFAULT_TIER_FRACS, FLAG_PQ, FLAG_SHUFFLE, StreamingDecoder, read_bytes,
-    write_progressive_tiers,
+    CompactEvent, DEFAULT_TIER_FRACS, FLAG_PQ, FLAG_SHUFFLE, SH_CENTROIDS, SH_SUBSPACE_DIM,
+    ShColumns, StreamingDecoder, read_bytes, write_progressive_tiers,
 };
 
 fn scene(n: usize, sh_degree: ShDegree) -> Gaussians {
@@ -28,6 +28,15 @@ fn scene(n: usize, sh_degree: ShDegree) -> Gaussians {
             .map(|i| wave(i % 97, 0.13))
             .collect(),
     )
+}
+
+/// Smooth coefficients compress best without a codebook.
+fn add_sh_noise(scene: &mut Gaussians) {
+    let mut state = 1u32;
+    for c in &mut scene.sh_rest {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *c = (state >> 16) as f32 / 65_536.0 - 0.5;
+    }
 }
 
 fn assert_batches_match_eager(scene: &Gaussians, fracs: &[f32], flags: u8, batch: usize) {
@@ -74,14 +83,46 @@ fn batches_match_eager_decode() {
 #[test]
 fn batches_match_eager_decode_with_codebook() {
     let mut scene = scene(100_000, ShDegree::new(3));
-    let mut state = 1u32;
-    for c in &mut scene.sh_rest {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        *c = (state >> 16) as f32 / 65_536.0 - 0.5;
-    }
+    add_sh_noise(&mut scene);
     let flags = FLAG_SHUFFLE | FLAG_PQ;
     let bytes = write_progressive_tiers(&scene, &[1.0], flags);
     let uncompressed = crate::parse_header(&bytes).tiers[0].uncompressed_size;
     assert!(uncompressed < 100_000 * 45, "{uncompressed}");
     assert_batches_match_eager(&scene, &[1.0], flags, 30_000);
+}
+
+#[test]
+fn columns_match_decoded_splats() {
+    let mut scene = scene(110_000, ShDegree::new(3));
+    add_sh_noise(&mut scene);
+    let mut codebook_tiers = 0;
+    for event in StreamingDecoder::new().extend_compact(&write_progressive_tiers(
+        &scene,
+        &[0.05, 1.0],
+        FLAG_SHUFFLE | FLAG_PQ,
+    )) {
+        let CompactEvent::TierReady { index: _, tier } = event else {
+            continue;
+        };
+        let columns = tier.columns();
+        let decoded = tier.decode();
+        codebook_tiers += usize::from(matches!(columns.sh, ShColumns::Codebook { .. }));
+        for i in (0..tier.count()).step_by(97) {
+            assert_eq!(columns.position(i), decoded.positions[i]);
+            let scale = columns.scale.map(|plane| f32::from(plane[i]) / 16.0 - 10.0);
+            assert_eq!(Vec3::from(scale), decoded.scale[i]);
+            for k in 0..45 {
+                let byte = match columns.sh {
+                    ShColumns::Codebook { codebook, indices } => {
+                        let subspace = k / SH_SUBSPACE_DIM;
+                        let centroid = subspace * SH_CENTROIDS + usize::from(indices[subspace][i]);
+                        codebook[centroid * SH_SUBSPACE_DIM + k % SH_SUBSPACE_DIM]
+                    }
+                    ShColumns::Rows(rows) => rows[i * 45 + k],
+                };
+                assert_eq!(spz4::dequant_sh(byte), decoded.sh_rest[i * 45 + k]);
+            }
+        }
+    }
+    assert_eq!(codebook_tiers, 1);
 }

@@ -2,6 +2,7 @@
 
 use gaussamer_types::{Gaussians, ShDegree};
 
+use crate::columns::TierColumns;
 use crate::decode::decode_tier_range_into;
 use crate::{ProgAccum, ProgTier};
 
@@ -26,6 +27,16 @@ impl DecompressedTier {
     /// Number of splats in the tier.
     pub const fn count(&self) -> usize {
         self.tier.count
+    }
+
+    /// The quantized attributes. Requires [`crate::ProgHeader::has_columns`].
+    pub fn columns(&self) -> TierColumns<'_> {
+        TierColumns::new(
+            &self.raw,
+            self.tier.count,
+            self.sh_degree.rest_floats_per_gaussian(),
+            self.flags,
+        )
     }
 
     /// Decodes the whole tier at once.
