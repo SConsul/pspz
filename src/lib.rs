@@ -11,6 +11,7 @@
 //!
 //! Layered on top of the Niantic SPZ v4 per-stream encodings from [`spz4`].
 
+mod columns;
 #[cfg(not(target_arch = "wasm32"))]
 mod coverage;
 mod decode;
@@ -19,6 +20,9 @@ mod stream;
 mod tier;
 mod zstd_push;
 
+pub use columns::{
+    Planes, SH_CENTROIDS, SH_SUBSPACE_DIM, SH_SUBSPACES, ShColumns, TierColumns,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use decode::read_file;
 pub use decode::{
