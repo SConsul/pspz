@@ -187,7 +187,34 @@ pub fn decode_tier_into(
     flags: u8,
     acc: &mut ProgAccum,
 ) {
-    let tc = tier.count;
+    decode_tier_range_into(raw, tier, sh_degree, flags, 0..tier.count, acc);
+}
+
+/// Bytes of the elements in `range` from a column of `width` byte planes, each `n` long.
+fn planes(column: &[u8], n: usize, width: usize, range: &Range<usize>) -> Vec<u8> {
+    assert_eq!(column.len(), n * width);
+    let mut out = Vec::with_capacity(range.len() * width);
+    for plane in column.chunks_exact(n) {
+        out.extend_from_slice(&plane[range.clone()]);
+    }
+    out
+}
+
+/// Decode only the splats in `range` of a decompressed tier blob, appending them to `acc`.
+///
+/// Decoded splats are several times larger than the blob, so decoding a big tier in ranges
+/// bounds the peak memory.
+pub(crate) fn decode_tier_range_into(
+    raw: &[u8],
+    tier: &ProgTier,
+    sh_degree: ShDegree,
+    flags: u8,
+    range: Range<usize>,
+    acc: &mut ProgAccum,
+) {
+    let n = tier.count;
+    assert!(!range.is_empty() && range.end <= n, "{range:?} {n}");
+    let tc = range.len();
     let rest_per = sh_degree.rest_floats_per_gaussian();
     let fixed_scale = 1.0 / (1u32 << FRACTIONAL_BITS) as f32;
     let TierLayout {
@@ -199,7 +226,7 @@ pub fn decode_tier_into(
         sh_cb,
         sh_idx,
         use_pq,
-    } = tier_layout(raw.len(), tc, rest_per, flags);
+    } = tier_layout(raw.len(), n, rest_per, flags);
 
     // Grow each accumulator by this tier's splats and decode straight into
     // the freshly-appended tail (filler is immediately overwritten), so no
@@ -232,27 +259,29 @@ pub fn decode_tier_into(
     let rotation = &mut rotation[rot_off..];
     let sh_rest = &mut sh_rest[sh_off..];
 
+    let elements =
+        |column: Range<usize>, width: usize| &raw[column][range.start * width..range.end * width];
+    decode_alphas_into(elements(alpha, 1), opacity);
     if flags & FLAG_SHUFFLE != 0 {
-        let pos_us = byte_unshuffle(&raw[pos], 9);
-        let color_us = byte_unshuffle(&raw[color], 3);
-        let scale_us = byte_unshuffle(&raw[scale], 3);
-        let rot_us = byte_unshuffle(&raw[rot], 4);
+        let pos_us = byte_unshuffle(&planes(&raw[pos], n, 9, &range), 9);
+        let color_us = byte_unshuffle(&planes(&raw[color], n, 3, &range), 3);
+        let scale_us = byte_unshuffle(&planes(&raw[scale], n, 3, &range), 3);
+        let rot_us = byte_unshuffle(&planes(&raw[rot], n, 4, &range), 4);
         decode_positions_into(&pos_us, positions, fixed_scale);
-        decode_alphas_into(&raw[alpha], opacity);
         decode_colors_into(&color_us, sh_dc);
         decode_scales_into(&scale_us, scale_dst);
         decode_rotations_compact_into(&rot_us, rotation);
     } else {
-        decode_positions_into(&raw[pos], positions, fixed_scale);
-        decode_alphas_into(&raw[alpha], opacity);
-        decode_colors_into(&raw[color], sh_dc);
-        decode_scales_into(&raw[scale], scale_dst);
-        decode_rotations_into(&raw[rot], rotation);
+        decode_positions_into(elements(pos, 9), positions, fixed_scale);
+        decode_colors_into(elements(color, 3), sh_dc);
+        decode_scales_into(elements(scale, 3), scale_dst);
+        decode_rotations_into(elements(rot, 4), rotation);
     }
     if use_pq {
-        pq::decode_sh_into(&raw[sh_cb], &raw[sh_idx], tc, rest_per, sh_rest);
+        let indices = planes(&raw[sh_idx], n, pq::indices_bytes(1, rest_per), &range);
+        pq::decode_sh_into(&raw[sh_cb], &indices, tc, rest_per, sh_rest);
     } else {
-        decode_sh_into(&raw[sh_cb], sh_rest);
+        decode_sh_into(elements(sh_cb, rest_per), sh_rest);
     }
 }
 

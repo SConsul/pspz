@@ -12,8 +12,9 @@
 
 use gaussamer_types::Gaussians;
 
+use crate::tier::DecompressedTier;
 use crate::zstd_push::PushDecompressor;
-use crate::{HEADER_BYTES, ProgAccum, ProgHeader, decode_tier_into, parse_header};
+use crate::{HEADER_BYTES, ProgHeader, parse_header};
 
 /// Emitted by [`StreamingDecoder::extend`] as structure decodes.
 pub enum StreamEvent {
@@ -24,6 +25,17 @@ pub enum StreamEvent {
     /// Concatenating every tier's `gaussians` in `index` order reproduces
     /// the eager [`crate::read_bytes`] result.
     TierReady { index: usize, gaussians: Gaussians },
+}
+
+/// Emitted by [`StreamingDecoder::extend_compact`] as structure decodes.
+pub enum CompactEvent {
+    /// See [`StreamEvent::Header`].
+    Header(ProgHeader),
+    /// One tier fully decompressed, for the caller to decode in batches.
+    TierReady {
+        index: usize,
+        tier: DecompressedTier,
+    },
 }
 
 enum State {
@@ -64,6 +76,23 @@ impl StreamingDecoder {
     /// during this call; an empty vec means "more bytes needed". Calls after
     /// the final tier landed panic — the file is over.
     pub fn extend(&mut self, chunk: &[u8]) -> Vec<StreamEvent> {
+        self.extend_compact(chunk)
+            .into_iter()
+            .map(|event| match event {
+                CompactEvent::Header(header) => StreamEvent::Header(header),
+                CompactEvent::TierReady { index, tier } => StreamEvent::TierReady {
+                    index,
+                    gaussians: tier.decode(),
+                },
+            })
+            .collect()
+    }
+
+    /// Like [`Self::extend`], but leaves each tier in its compact form.
+    ///
+    /// Decoded splats take several times the memory, so decoding a tier with
+    /// [`DecompressedTier::batches`] keeps the peak low for large scenes.
+    pub fn extend_compact(&mut self, chunk: &[u8]) -> Vec<CompactEvent> {
         let mut events = Vec::new();
         // Header phase: accumulate until the full header + TOC parses, then
         // stream whatever bytes of the first tier this chunk already carries.
@@ -79,7 +108,7 @@ impl StreamingDecoder {
                 }
                 let header = parse_header(buf);
                 let tail = buf[toc_end..].to_vec();
-                events.push(StreamEvent::Header(header.clone()));
+                events.push(CompactEvent::Header(header.clone()));
                 self.state = State::Streaming {
                     header,
                     tier_idx: 0,
@@ -98,7 +127,7 @@ impl StreamingDecoder {
         events
     }
 
-    fn feed_tiers(&mut self, mut chunk: &[u8], events: &mut Vec<StreamEvent>) {
+    fn feed_tiers(&mut self, mut chunk: &[u8], events: &mut Vec<CompactEvent>) {
         while !chunk.is_empty() {
             let finished = match &mut self.state {
                 State::Streaming {
@@ -124,11 +153,9 @@ impl StreamingDecoder {
                         continue;
                     }
                     let raw = decomp.take().unwrap().finish();
-                    let mut acc = ProgAccum::with_capacity(tier.count, sh_degree);
-                    decode_tier_into(&raw, &tier, sh_degree, flags, &mut acc);
-                    events.push(StreamEvent::TierReady {
+                    events.push(CompactEvent::TierReady {
                         index: *tier_idx,
-                        gaussians: acc.into_gaussians(sh_degree),
+                        tier: DecompressedTier::new(raw, tier, sh_degree, flags),
                     });
                     *tier_idx += 1;
                     *tier_fed = 0;
