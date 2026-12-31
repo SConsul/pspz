@@ -40,7 +40,8 @@ impl DecompressedTier {
             .map(move |start| self.decode_range(start, (start + max_splats).min(self.count())))
     }
 
-    fn decode_range(&self, start: usize, end: usize) -> Gaussians {
+    /// Decodes the splats `start..end` of the tier.
+    pub fn decode_range(&self, start: usize, end: usize) -> Gaussians {
         let mut acc = ProgAccum::with_capacity(end - start, self.sh_degree);
         decode_tier_range_into(
             &self.raw,
